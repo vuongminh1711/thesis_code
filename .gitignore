@@ -1,0 +1,8 @@
+# Generated IQ files (.fc32 + .json/.mat sidecars); regenerate with genLteUplink
+iq_capture/
+
+# MATLAB / Simulink caches and autosaves
+slprj/
+*.slxc
+*.asv
+*.autosave
