@@ -18,12 +18,12 @@ cd matlab/UL                          % from the repo root (thesis_code)
 genLteUplink()                        % defaults: 10 MHz cell, 48 PRB QPSK, 10 frames
 ```
 
-This writes three files to `./iq_capture/` under the **current MATLAB folder**, so run it from `matlab/UL` to keep them in `matlab/UL/iq_capture/`. To run it from elsewhere, use `addpath('<repo>/matlab/UL')` and set `'outFile'`. The `iq_capture/` folders are git-ignored: the files are large and the default seed (`rngSeed = 1`) regenerates them exactly.
+This writes three files to `./UL generated/` under the **current MATLAB folder**, so run it from `matlab/UL` to keep them in `matlab/UL/UL generated/`. To run it from elsewhere, use `addpath('<repo>/matlab/UL')` and set `'outFile'`. The `UL generated/` folders are git-ignored: the files are large and the default seed (`rngSeed = 1`) regenerates them exactly.
 
 It prints a summary:
 
 ```
-LTE uplink written: .../iq_capture/lte_ul_50RB_prb1-48_mcs10_10fr.fc32
+LTE uplink written: .../UL generated/lte_ul_50RB_prb1-48_mcs10_10fr.fc32
   15.36 MS/s, 1553664 samples (101.2 ms), fc 763.000 MHz (metadata)
   50 RB cell 241 | PUSCH PRB 1-48, MCS 10 (QPSK), TBS 8504 bits, code rate ~0.62
   100/100 subframes with PUSCH, 0 with SRS
@@ -81,7 +81,7 @@ Parameter names are not case-sensitive. An unknown name or an invalid value stop
 | | `targetdBFS` | `-1` | Target peak (or RMS of the active LTE part) relative to full scale 1.0 |
 | Output | `centerFreqHz` | `763e6` | **Metadata only** (JSON and plot axis); see below |
 | | `rngSeed` | `1` | Payload seed for repeatable files; `[]` uses MATLAB's global random stream |
-| | `outFile` | `''` | Output path; `''` builds a name from the settings under `./iq_capture/` |
+| | `outFile` | `''` | Output path; `''` builds a name from the settings under `./UL generated/` |
 | | `saveJson`, `saveMat` | `true` | Write the sidecar files |
 | Checks | `verify` | `true` | Demodulate and decode the written file and report CRC, bit errors and EVM |
 | | `plot` | `true` | Plot the resource grid, spectrum and envelope |
