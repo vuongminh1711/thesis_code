@@ -38,6 +38,13 @@ classdef X310Link < handle
                  'Use 184.32e6 for the LTE rates (15.36 MS/s -> factor 12).'], ...
                 c.masterClockRate/1e6, c.sampleRate/1e6);
             obj.SampleRate = c.sampleRate;
+            if isempty(c.samplesPerFrame)                     % 1 ms at whatever rate the reference uses
+                obj.Cfg.samplesPerFrame = round(1e-3 * c.sampleRate);
+            end
+            if c.sampleRate > 20e6
+                warning('X310Link:rate', ['%.2f MS/s in both directions (75/100 RB) needs the 10 GbE ' ...
+                    'port; 1 GbE carries about 25 MS/s of int16 IQ in total per direction.'], c.sampleRate/1e6);
+            end
         end
 
         function open(obj)
@@ -144,7 +151,7 @@ classdef X310Link < handle
             c.rxAntennaPort   = 'RX2';      % 'RX2' | 'TX/RX'
             c.txGain          = 10;         % dB; start low, raise while watching RX headroom
             c.rxGain          = 15;         % dB
-            c.samplesPerFrame = 15360;      % 1 ms at 15.36 MS/s
+            c.samplesPerFrame = [];         % [] = 1 ms at the reference rate (15360 at 15.36 MS/s)
             c.flushFrames     = 1;          % frames discarded at the start of each burst
             c.txSettleSec     = 0.5;
         end

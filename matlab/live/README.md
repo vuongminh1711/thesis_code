@@ -96,7 +96,7 @@ Uplink off. MATLAB asks you to switch the canceller off, then on (press Enter ea
 | `txChannel` / `rxChannel` | `1` / `2` | RF0 (slot A) transmits, RF1 (slot B) receives |
 | `rxAntennaPort` | `'RX2'` | RF1 input port |
 | `txGain` / `rxGain` | `10` / `15` dB | Start low and raise while watching the RX level |
-| `samplesPerFrame` | `15360` | 1 ms per receiver frame |
+| `samplesPerFrame` | `[]` | `[]` = 1 ms at the reference rate (15360 at 15.36 MS/s, 7680 at 7.68 MS/s) |
 | `flushFrames` | `1` | Frames discarded at the start of each capture |
 
 The sample rate comes from the reference (15.36 MS/s for 10 MHz).

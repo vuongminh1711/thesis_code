@@ -30,11 +30,14 @@ cfg.regenerate = false;      % true = rebuild even if the reference exists (in m
 %% ---------------- X310 ----------------
 cfg.radio = X310Link.defaultConfig();
 cfg.radio.ipAddress     = "192.168.10.2";
-cfg.radio.centerFreqHz  = 763e6;        % same as the AWG downlink (IBFD)
+cfg.radio.centerFreqHz  = 763e6;        % Hz, TX and RX; same as the AWG downlink (IBFD)
 cfg.radio.clockSource   = 'Internal';   % 'External' when the 10 MHz is shared with the AWG
-cfg.radio.txGain        = 10;           % dB, RF0
-cfg.radio.rxGain        = 15;           % dB, RF1
-cfg.radio.rxAntennaPort = 'RX2';
+cfg.radio.txChannel     = 1;            % 1 = RF0 (slot A, TX/RX port) transmits the uplink
+cfg.radio.rxChannel     = 2;            % 2 = RF1 (slot B) receives after the canceller
+cfg.radio.rxAntennaPort = 'RX2';        % RF1 input: 'RX2' | 'TX/RX'
+cfg.radio.txGain        = 10;           % dB; start low, raise while watching the RX level
+cfg.radio.rxGain        = 15;           % dB; lower if the console warns "RX near full scale"
+% sample rate and samplesPerFrame (1 ms) follow the reference: 15.36 MS/s for 50 RB, 7.68 MS/s for 25 RB
 
 %% ---------------- Simulation (backend 'sim' only) ----------------
 cfg.sim = SimLink.defaultConfig();
