@@ -1,6 +1,6 @@
-<h1 align="center"><b>System Design</b></h1>
+<h1 align="center" style="border-bottom: none;"><b>System Design</b></h1>
 
-## 1 Measurement setup (plan)
+<h2 style="border-bottom: none;">1 Measurement setup</h2>
 
 ### 1.1 Hardware
 
