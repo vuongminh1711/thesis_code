@@ -7,7 +7,7 @@
 All signals are on the same carrier (in-band full duplex, 763 MHz).
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"lineColor": "#bd93f9", "edgeLabelBackground": "#44475a", "textColor": "#f8f8f2", "fontSize": "15px"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"lineColor": "#bd93f9", "edgeLabelBackground": "#f8f8f2", "textColor": "#282a36", "fontSize": "15px"}}}%%
 flowchart LR
     GEN["MATLAB<br/>genLteUplink.m"] -->|"uplink waveform"| USRP["USRP X310<br/>RF0: TX uplink (SOI)<br/>RF1: RX after SIC"]
     AWG["AWG<br/>LTE downlink"]
@@ -28,7 +28,7 @@ flowchart LR
     class AWG awg
     class SIC sic
     class SUM sum
-    linkStyle default stroke-width:2px
+    linkStyle default stroke-width:2px,color:#282a36
 ```
 
 ### 1.2 Hardware
