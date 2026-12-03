@@ -1,4 +1,4 @@
-# genLteUplink
+# genLteUplink and analyzeLteUplink
 
 Generates a representative **LTE FDD uplink**, a UE transmitting SC-FDMA PUSCH with DMRS and optional SRS. The output is an `.fc32` IQ file that a USRP (via GNU Radio or UHD) can play back.
 
@@ -163,7 +163,82 @@ lte = x[meta['lteStartSample']:]
 fs = meta['sampleRateHz']
 ```
 
-To decode a captured uplink in MATLAB, divide by `ref.gain`, then use `lteSCFDMADemodulate(ref.ue, ...)` followed by `ltePUSCHDecode` and `lteULSCHDecode`. Set `ue.NFrame`, `ue.NSubframe` and `ue.Shortened` per subframe from `ref.sfShortened`. The verification block in `genLteUplink.m` shows the full sequence.
+To decode a received uplink, use `analyzeLteUplink` (next section).
+
+## Analyzing a received uplink: analyzeLteUplink
+
+`analyzeLteUplink` measures a received uplink against the reference that `genLteUplink` wrote, usually the uplink after it was mixed with the interference and passed through the self-interference canceller. It reads the reference `.json` and `.mat`, so every transmitted bit and symbol is known.
+
+```matlab
+cd matlab/UL
+r = analyzeLteUplink('lte_ul_50RB_prb13-36_mcs10_500fr', 'path/to/after_sic.fc32');
+```
+
+- The first argument is the reference base name. It is looked up in `UL generated/`. A full path, with or without extension, also works.
+- The second argument is the received signal: a `.fc32` path, or a complex vector already in MATLAB.
+
+It prints a summary, plots the results, and saves `<rx>_analysis.mat` and `<rx>_analysis.json` next to the received file:
+
+```
+  sync preamble, peak 31.4 dB over floor, offset 1000, CFO 301.0 Hz, clock +0.01 ppm
+  200 subframes (0.20 s) | rx peak -9.4 dBFS, RMS -18.8 dBFS
+  EVM   18.68% (-14.6 dB), median 18.68%, worst subframe 19.11%  ->  SINR 14.6 dB
+  raw BER   0.000e+00  (0 / 1382400 bits, before decoding)
+  coded BER 0.000e+00  (0 / 852800 bits)
+  BLER      0.000e+00  (0 / 200 CRC fails)
+```
+
+### Metrics
+
+| Metric | What it is |
+|---|---|
+| EVM | RMS error of the equalized PUSCH symbols after transform deprecoding (the QPSK/16QAM points), relative to the transmitted ones. Also given per subframe (time) and per subcarrier (frequency). |
+| SINR | −EVM in dB: signal to residual interference plus noise after the equalizer |
+| raw BER | Hard decisions on the codeword bits before turbo decoding. The most sensitive measure of residual interference. |
+| coded BER | Bit errors in the decoded transport blocks |
+| BLER | Fraction of subframes whose transport-block CRC failed |
+
+Coded BER and BLER tend to stay at 0 until the link fails all at once, so EVM and raw BER show the cancellation quality best.
+
+The figure has four panels: the constellation, EVM and raw BER per subframe, EVM per subcarrier (shows where residual interference sits in frequency), and the received spectrum against the expected uplink alone (interference outside the PUSCH band stands out).
+
+### Receiver
+
+1. Resampling to the LTE rate if `rxSampleRate` differs from the JSON.
+2. Timing: correlation with the preamble. If its peak is weak, correlation with a slice of the known LTE waveform, which has more gain.
+3. CFO: coarse from the repeated preamble symbols, fine from the DMRS of the first subframes, then tracked.
+4. Per subframe: SC-FDMA demodulation, DMRS channel estimate, MMSE equalization, deprecoding, PUSCH and UL-SCH decoding.
+5. Timing tracking follows sample-clock drift between separate USRPs and reports it in ppm.
+
+The received signal can be longer or shorter than the reference and can start anywhere in it. A looped USRP playback is followed across loops.
+
+### Options
+
+Pass options as name/value pairs. `analyzeLteUplink('defaults')` lists all of them.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `rxSampleRate` | `[]` | Sample rate of the received signal in Hz; `[]` uses the reference rate. Set it when the capture is at another rate (e.g. an X310 on a 200 MHz master clock). |
+| `skipMs` | `0` | Ignore the start of the received signal, e.g. while an adaptive canceller converges |
+| `maxSubframes` | `[]` | Analyze at most this many PUSCH subframes; `[]` analyzes all of them |
+| `syncMethod` | `'auto'` | `'auto'`, `'preamble'` or `'waveform'` |
+| `syncOffset`, `cfoHz` | `[]` | Skip the search and use this timing/CFO (see below) |
+| `syncThresholddB` | `16` | Correlation peak over its mean needed to trust the sync |
+| `equalizer` | `'MMSE'` | `'MMSE'` or `'ZF'` |
+| `plot`, `saveResults` | `true` | Figure, and the `_analysis.mat/.json` files |
+
+### When the interference buries the uplink
+
+In full duplex the interference can be much stronger than the uplink, especially before cancellation. Sync then fails with an error instead of producing meaningless numbers. If another file has the same timing (e.g. before-SIC and after-SIC outputs of a digital canceller on the same capture), sync on the cleaner one and reuse it:
+
+```matlab
+a = analyzeLteUplink(ref, 'after_sic.fc32');
+b = analyzeLteUplink(ref, 'before_sic.fc32', 'syncOffset', a.sync.offset, 'cfoHz', a.sync.cfoHz);
+```
+
+### Run time
+
+About 50 ms per subframe, so roughly 4 minutes for a 5 s capture. Use `maxSubframes` for a quick look.
 
 ## Scope
 
