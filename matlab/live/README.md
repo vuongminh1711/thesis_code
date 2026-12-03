@@ -1,0 +1,135 @@
+# Live uplink test on one USRP X310
+
+Transmits the LTE uplink from `genLteUplink` on X310 RF0 and captures the signal after the canceller on RF1. Each capture is measured with `analyzeLteUplink`, either live in a dashboard or later from saved files.
+
+```
+AWG ── LTE downlink (self-interference) ──┐      AWG copy of the downlink ──> canceller
+                                          v
+X310 RF0 ── LTE uplink (SOI) ──>  [ channel + canceller ]  ──> X310 RF1 ──> MATLAB
+```
+
+All transmitting and receiving happens in one MATLAB program, because only one program can use the X310 at a time. RF0 loops the uplink in the background (`transmitRepeat`) while RF1 captures (`comm.SDRuReceiver`).
+
+**The radio calls have not been run on hardware yet.** They follow the MATLAB R2026a documentation, and the objects build with these settings. The rest has been tested end to end with the simulated radio (`backend 'sim'`).
+
+## Requirements
+
+- MATLAB R2026a or later, with Communications Toolbox, LTE Toolbox, Signal Processing Toolbox and the Wireless Testbench Support Package for NI USRP Radios (`transmitRepeat` needs R2026a)
+- USRP X310 with two WBX daughterboards, on 1 GbE at `192.168.10.2`
+- The default Ettus FPGA image, at the UHD version MATLAB ships with
+- `../UL/genLteUplink.m` and `../UL/analyzeLteUplink.m` (added to the path automatically)
+
+## Files
+
+| File | What it does |
+|---|---|
+| `main.m` | Settings, then one call to `runUplink(cfg)`. The only file you normally edit. |
+| `runUplink.m` | Picks or generates the reference, opens the radio and runs the mode. On return, on an error and on Ctrl-C, it stops TX and releases the radio. |
+| `liveUplinkLoop.m` | Live loop: capture a snapshot, analyze it, update the dashboard, repeat. |
+| `X310Link.m` | The X310: TX on channel 1 (RF0, TX/RX port), RX on channel 2 (RF1, RX2 port). |
+| `SimLink.m` | Simulated radio with the same functions as `X310Link` (CFO, noise, residual interference, DC offset, dropped samples). |
+
+## Quick start
+
+1. Close GNU Radio and any `uhd_*` tool, so nothing else holds the radio.
+2. Check that MATLAB sees the radio: `findsdru("192.168.10.2", StatusOnly=false)`. If it does not, load the FPGA image with `sdruload('Device', 'x310', 'IPAddress', '192.168.10.2')`.
+3. Open `main.m`, set `cfg.mode` and `cfg.backend`, and run it (F5, or `run main.m` from any folder).
+
+`main.m` is a script and takes no arguments. Every setting is in its config block.
+
+## Which reference is used
+
+You do not have to give a file name. The reference (the uplink to transmit and to measure against) is chosen from two settings in `main.m`:
+
+| `cfg.gen` | `cfg.refName` | Reference used |
+|---|---|---|
+| `struct()` (default) | `''` (default) | genLteUplink defaults: `../UL/UL generated/lte_ul_50RB_prb1-48_mcs10_10fr` |
+| e.g. `struct('mcs', 15, 'nPRB', 24, 'prbStart', 13)` | `''` | The name genLteUplink would give those settings: `lte_ul_50RB_prb13-36_mcs15_10fr` |
+| anything | a name, e.g. `'ibfd_test1'` | `../UL/UL generated/ibfd_test1` |
+| anything | a path, e.g. `'/data/ref/ibfd_test1'` | that path (extension optional) |
+
+- If the reference does not exist yet, it is generated with `cfg.gen` the first time.
+- If it exists but was built with settings that differ from `cfg.gen`, the run stops with an error and nothing is overwritten. Earlier captures were measured against that file. Give the new settings their own `cfg.refName`, or set `cfg.regenerate = true` to overwrite on purpose.
+- To reuse an existing file as it is, set `cfg.refName` and leave `cfg.gen = struct()`.
+- The auto name only contains bandwidth, PRBs, MCS and frames. When you change anything else (SRS, hopping, seed, ...), give the reference its own `cfg.refName`.
+
+## Modes
+
+### `live`: near-real-time measurement
+
+Loops the uplink and repeats: capture `cfg.live.snapshotMs` (40 ms) from RF1, analyze it, update the dashboard. Close the figure to stop.
+
+- Analysis takes about 50 ms of CPU per 1 ms subframe, so a 40 ms snapshot refreshes about every 3 s. It is for tuning (gains, canceller), not for the final numbers.
+- Every snapshot is synced on its own. A snapshot that contains the preamble syncs on it; otherwise it syncs on the LTE waveform.
+- A snapshot with dropped samples is skipped (a gap would break timing and give a wrong EVM).
+- When the uplink is buried (canceller off, gain too low) the status shows "no sync" and the loop keeps going.
+- Console: one line per snapshot with RX level, EVM, SINR, raw BER, BLER, carrier leakage and CFO. Set `cfg.live.quiet = false` for the full analyzer report.
+- Dashboard: EVM and SINR per snapshot, raw BER and BLER per snapshot, the latest constellation, and the latest RF1 spectrum. The title shows the running total BLER.
+- `cfg.live.recordDir`: if set, every analyzed snapshot is also saved there as `.fc32` + `.json`.
+
+### `record`: capture for offline analysis
+
+Loops the uplink, waits `cfg.record.settleSec`, captures `cfg.record.seconds` (1 s by default) of continuous samples, saves them and analyzes the file with plots.
+
+- Output: `../UL/UL generated/captures/rx_<date>_<time>.fc32` + `.json` (radio settings, reference, time), and the analysis `_analysis.mat/.json` next to it. The folder is git-ignored.
+- 1 s is 15.36 M samples, 123 MB as fc32, held in memory during the capture.
+- Analyze again later with any options:
+  ```matlab
+  r = analyzeLteUplink('lte_ul_50RB_prb1-48_mcs10_10fr', 'path/to/rx_....fc32', 'evmMode', 'annexF');
+  ```
+- Use these files for the thesis numbers.
+
+### `depth`: cancellation depth
+
+Uplink off. MATLAB asks you to switch the canceller off, then on (press Enter each time), captures `cfg.depth.ms` from RF1 each time and prints the in-band power (±NULRB·90 kHz) and the difference.
+
+- The result is meaningful only while the "on" level is above the RX noise floor. Check the floor once with the AWG off.
+
+## Radio settings (`cfg.radio`)
+
+| Field | Default | Meaning |
+|---|---|---|
+| `ipAddress` | `"192.168.10.2"` | X310 address |
+| `centerFreqHz` | `763e6` | Same as the AWG downlink (in-band full duplex) |
+| `masterClockRate` | `184.32e6` | 184.32 MHz / 12 = 15.36 MS/s. The default 200 MHz cannot make the LTE rates. |
+| `clockSource` | `'Internal'` | `'External'` when the 10 MHz reference is shared with the AWG (recommended) |
+| `txChannel` / `rxChannel` | `1` / `2` | RF0 (slot A) transmits, RF1 (slot B) receives |
+| `rxAntennaPort` | `'RX2'` | RF1 input port |
+| `txGain` / `rxGain` | `10` / `15` dB | Start low and raise while watching the RX level |
+| `samplesPerFrame` | `15360` | 1 ms per receiver frame |
+| `flushFrames` | `1` | Frames discarded at the start of each capture |
+
+The sample rate comes from the reference (15.36 MS/s for 10 MHz).
+
+**1 GbE:** TX and RX each carry 15.36 MS/s × 4 bytes = 61 MB/s. Ethernet is full duplex, so each direction runs at about half of the 125 MB/s. That works but leaves little margin: watch for `U` (TX underrun) and `O` (RX overrun) printed by UHD.
+
+**WBX:** covers 763 MHz. RF0 transmits on its TX/RX port; RF1 receives on RX2.
+
+## Simulation without a radio
+
+Set `cfg.backend = 'sim'`. `cfg.sim` sets the impairments: `cfoHz`, `snrdB`, `interferencedB` (residual interference with the canceller on, relative to the uplink), `interferenceOffdB` (canceller off), `dcdBc`, `dropProb`. Use it to try settings and the workflow before going to the lab. Absolute dBFS levels in the simulation mean nothing (no ADC clipping).
+
+## First run on the X310
+
+1. Short reference (`cfg.gen = struct('nFrames', 2)` with its own `cfg.refName`), low gains, attenuators between the ports.
+2. `record` mode first, 1 s. In the analysis:
+   - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink has gaps, which show as EVM/BLER spikes. Look for `U` in the console.
+   - **Loop boundary:** if the repeat adds or drops samples where the loop restarts, subframes right after each restart fail. They are spaced by the reference length (21 ms for 2 frames).
+3. Then `live` mode. Compare a run with `cfg.live.pauseSec = 5`: if the numbers improve, the analysis is starving TX.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `X310Link:notFound` | Wrong IP or subnet, another program holds the radio, or the wrong FPGA image (`sdruload`) |
+| "dropped samples" on every snapshot | 1 GbE or the PC cannot keep up: shorter snapshots, close other programs, check the network settings |
+| "no sync" | Uplink buried: canceller off or not converged, TX gain too low, wrong frequency |
+| "RX near full scale" | Lower `rxGain` or add attenuation; clipping ruins EVM |
+| `runUplink:refMismatch` | `cfg.gen` differs from the stored reference: new `cfg.refName` or `cfg.regenerate = true` |
+| EVM spikes that come and go | TX underruns while MATLAB analyzes (see "First run") |
+
+## Limitations
+
+- Near-real-time only: each snapshot is analyzed after it is captured, about 50× slower than real time.
+- Separate snapshots do not share timing, so each one is synced from scratch. `syncOffset`/`cfoHz` from one snapshot cannot be reused for the next.
+- The AWG and the canceller are set by hand (no Instrument Control Toolbox).
