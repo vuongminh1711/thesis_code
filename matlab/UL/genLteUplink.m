@@ -65,6 +65,7 @@ pusch.OrthCover      = 'Off';
 tbs = double(lteTBS(cfg.nPRB, itbs));   % integer class otherwise, which breaks ratios
 
 srs = struct();
+cellSrsPrb = zeros(0, 1);   % PRBs of the cell-specific SRS bandwidth (empty = no SRS)
 if cfg.srsEnable
     srs.NTxAnts        = 1;
     srs.SubframeConfig = cfg.srsSubframeConfig;
@@ -73,10 +74,12 @@ if cfg.srsEnable
     srs.BW             = cfg.srsBW;
     srs.HoppingBW      = cfg.srsHoppingBW;
     srs.TxComb         = cfg.srsTxComb;
-    srs.FreqDomPos     = cfg.srsFreqDomPos;
+    srs.FreqPosition   = cfg.srsFreqDomPos;   % n_RRC; the toolbox field is FreqPosition
     srs.CyclicShift    = cfg.srsCyclicShift;
-    srs.SeqGroup       = cfg.seqGroup;
+    % u (SeqGroup) and v (SeqIdx) are set per subframe in the loop, see srsSequence.
+    srs.SeqGroup       = 0;
     srs.SeqIdx         = 0;
+    cellSrsPrb = checkSrsConfig(ue, srs, 10 * cfg.nFrames);
 end
 
 if isempty(cfg.rngSeed)
@@ -93,42 +96,54 @@ nSfTotal = 10 * cfg.nFrames;
 grid        = complex(zeros(nSC, nSymSf * nSfTotal));
 trBlocks    = cell(nSfTotal, 1);
 sfActive    = false(nSfTotal, 1);   % PUSCH present
-sfShortened = false(nSfTotal, 1);   % last symbol reserved for SRS (cell-specific SRS subframe)
+sfShortened = false(nSfTotal, 1);   % PUSCH leaves the last symbol free (N_SRS = 1)
 sfSrs       = false(nSfTotal, 1);   % this UE sends SRS
 codedBits   = zeros(nSfTotal, 1);   % G = PUSCH capacity in bits
 
 for n = 0:nSfTotal-1
     ue.NFrame    = floor(n / 10);
     ue.NSubframe = mod(n, 10);
-    ue.Shortened = 0;
+    puschOn      = ismember(ue.NSubframe, cfg.activeSubframes);
+
+    % SRS first: it decides whether the PUSCH gives up the last symbol.
+    % Periodic SRS is sent whether or not PUSCH is scheduled in this subframe.
+    srsInd  = zeros(0, 1);
+    cellSrs = false;
     if cfg.srsEnable
-        srsInfo      = lteSRSInfo(ue, srs);
-        ue.Shortened = srsInfo.IsSRSSubframe;
+        srsInfo = lteSRSInfo(ue, srs);
+        cellSrs = logical(srsInfo.IsSRSSubframe);
+        srsInd  = lteSRSIndices(ue, srs);
     end
+    % TS 36.212 5.2.2.6: N_SRS = 1 if the UE sends PUSCH and SRS in the same subframe, or if
+    % the PUSCH allocation even partially overlaps the cell-specific SRS subframe and bandwidth.
+    ue.Shortened = double(~isempty(srsInd) || ...
+        (cellSrs && any(ismember(pusch.PRBSet, cellSrsPrb))));
     sfShortened(n+1) = logical(ue.Shortened);
 
     sfGrid = emptySf;
-    if ismember(ue.NSubframe, cfg.activeSubframes)
+    puschRe = zeros(0, 1);
+    if puschOn
         [puschInd, puschInfo] = ltePUSCHIndices(ue, pusch);
+        drsInd = ltePUSCHDRSIndices(ue, pusch);
         trBlk = randi(rs, [0 1], tbs, 1);
         % 3-arg form: the codeword length follows ue/pusch (incl. Shortened).
         % NB: the 4-arg form is (ue, chs, trblk, cqi), not an output length.
         cw    = lteULSCH(ue, pusch, trBlk);
         sfGrid(puschInd) = ltePUSCH(ue, pusch, cw);
-        sfGrid(ltePUSCHDRSIndices(ue, pusch)) = ltePUSCHDRS(ue, pusch);
+        sfGrid(drsInd) = ltePUSCHDRS(ue, pusch);
+        puschRe = [puschInd; drsInd];
 
         trBlocks{n+1}  = int8(trBlk);
         sfActive(n+1)  = true;
         codedBits(n+1) = puschInfo.G;
     end
 
-    % Periodic SRS is sent whether or not PUSCH is scheduled in this subframe.
-    if cfg.srsEnable
-        srsInd = lteSRSIndices(ue, srs);
-        if ~isempty(srsInd)
-            sfGrid(srsInd) = lteSRS(ue, srs);
-            sfSrs(n+1) = true;
-        end
+    if ~isempty(srsInd)
+        assert(isempty(intersect(srsInd, puschRe)), 'genLteUplink:srsCollision', ...
+            'SRS overlaps PUSCH resource elements in subframe %d.', n);
+        [srs.SeqGroup, srs.SeqIdx] = srsSequence(ue, numel(srsInd));
+        sfGrid(srsInd) = lteSRS(ue, srs);
+        sfSrs(n+1) = true;
     end
 
     grid(:, n*nSymSf + (1:nSymSf)) = sfGrid;
@@ -252,8 +267,8 @@ if cfg.verify
         'nCrcFail', nCrcFail, 'nBitErrors', nBitErr, ...
         'passed', nCrcFail == 0 && nBitErr == 0);
     if ~verify.passed
-        warning('genLteUplink:verify', '%d/%d subframes failed CRC (%d bit errors).', ...
-            nCrcFail, numel(active), nBitErr);
+        error('genLteUplink:verify', '%d/%d subframes failed CRC (%d bit errors) in %s.', ...
+            nCrcFail, numel(active), nBitErr, outFile);
     end
 end
 meta.verify = verify;
@@ -329,13 +344,13 @@ cfg.activeSubframes = 0:9;       % subframes (0..9) of each frame carrying PUSCH
 cfg.prbStart        = 1;         % first PRB, 0-based (PRB 0 and NULRB-1 left for PUCCH, as in a real cell)
 cfg.nPRB            = 48;        % number of PRBs; must be 2^a*3^b*5^c (DFT-precoding constraint)
 cfg.mcs             = 10;        % I_MCS 0..28, TS 36.213 Table 8.6.1-1: 0-10 QPSK, 11-20 16QAM, 21-28 64QAM
-cfg.rv              = 0;         % redundancy version 0..3
+cfg.rv              = 0;         % redundancy version; must be 0 (every subframe is a new TB, no HARQ retransmissions)
 
 % ---- DMRS ----
 cfg.groupHopping    = 'Off';     % 'Off' | 'Group' | 'Sequence'
-cfg.seqGroup        = 0;         % Delta_ss 0..29
-cfg.cyclicShift     = 0;         % n_DMRS^(1) 0..7, cell-specific
-cfg.dynCyclicShift  = 0;         % n_DMRS^(2) 0..7, from DCI format 0
+cfg.seqGroup        = 0;         % Delta_ss 0..29 (PUSCH DMRS only; SRS uses NCellID mod 30)
+cfg.cyclicShift     = 0;         % RRC cyclicShift 0..7 -> n_DMRS^(1) = 0,2,3,4,6,8,9,10 (TS 36.211 Table 5.5.2.1.1-2)
+cfg.dynCyclicShift  = 0;         % DCI format 0 cyclic shift field 0..7 -> n_DMRS^(2) = 0,6,3,4,2,8,10,9 (Table 5.5.2.1.1-1)
 
 % ---- SRS (optional) ----
 cfg.srsEnable         = false;
@@ -429,7 +444,10 @@ assert(n == 1, 'genLteUplink:cfg', ...
     ['nPRB = %d is not 2^a*3^b*5^c, which LTE PUSCH requires. Nearby valid values: %s.'], ...
     cfg.nPRB, mat2str(nearbyValidPrb(cfg.nPRB, cfg.NULRB - cfg.prbStart)));
 assert(isInt(cfg.mcs) && cfg.mcs >= 0 && cfg.mcs <= 28, 'genLteUplink:cfg', 'mcs must be an integer 0..28.');
-assert(isInt(cfg.rv) && cfg.rv >= 0 && cfg.rv <= 3, 'genLteUplink:cfg', 'rv must be 0..3.');
+assert(isInt(cfg.rv) && cfg.rv == 0, 'genLteUplink:cfg', ...
+    ['rv must be 0: every subframe carries a new transport block, and rv 1..3 is only used for ' ...
+     'HARQ retransmissions of a block already sent with rv 0 (TS 36.213 Table 8.6.1-1), which ' ...
+     'this generator does not model.']);
 assert(any(strcmpi(cfg.groupHopping, {'Off', 'Group', 'Sequence'})), 'genLteUplink:cfg', ...
     'groupHopping must be ''Off'', ''Group'' or ''Sequence''.');
 
@@ -468,6 +486,52 @@ elseif mcs <= 20
 else
     modulation = '64QAM'; itbs = mcs - 2;
 end
+end
+
+%% =====================================================================
+function cellPrb = checkSrsConfig(ue, srs, nSf)
+% Returns the PRBs of the cell-specific SRS bandwidth (m_SRS,0 of C_SRS, TS 36.211
+% 5.5.3.2), and checks that every UE-specific SRS subframe (I_SRS, TS 36.213 8.2) in
+% the file is a cell-specific SRS subframe (srs-SubframeConfig, TS 36.211 5.5.3.3).
+% lteSRSIndices only looks at I_SRS, so without this check an inconsistent pair puts
+% the SRS on top of an unshortened PUSCH.
+cellCfg = srs;
+cellCfg.BW        = 0;      % B_SRS = 0 gives the full cell SRS bandwidth m_SRS,0
+cellCfg.HoppingBW = 0;
+cellCfg.ConfigIdx = 0;      % I_SRS = 0: every 2 ms, offset 0, so subframe 0 carries SRS
+u0 = ue;
+u0.NFrame    = 0;
+u0.NSubframe = 0;
+[~, cellInfo] = lteSRSIndices(u0, cellCfg);
+cellPrb = cellInfo.PRBSet(:);
+
+for n = 0:nSf-1
+    ue.NFrame    = floor(n / 10);
+    ue.NSubframe = mod(n, 10);
+    srsInfo = lteSRSInfo(ue, srs);
+    if ~isempty(lteSRSIndices(ue, srs)) && ~srsInfo.IsSRSSubframe
+        error('genLteUplink:cfg', ...
+            ['srsConfigIdx %d puts SRS in subframe %d, which is not a cell-specific SRS ' ...
+             'subframe for srsSubframeConfig %d. Choose a UE SRS offset inside the cell SRS subframes.'], ...
+            srs.ConfigIdx, ue.NSubframe, srs.SubframeConfig);
+    end
+end
+end
+
+function [u, v] = srsSequence(ue, mSc)
+% SRS base sequence group u and number v for the slot carrying the SRS
+% (n_s = 2*NSubframe+1), TS 36.211 5.5.3.1:
+%   u = (f_gh(n_s) + f_ss^PUCCH) mod 30, f_ss^PUCCH = NCellID mod 30 (5.5.1.3, no Delta_ss)
+%   v = c(n_s) with sequence hopping and M_sc^RS >= 6*N_sc^RB, else 0 (5.5.1.4,
+%       generator initialised with f_ss^PUSCH, i.e. with Delta_ss)
+% lteSRS uses SeqGroup/SeqIdx as given and does no hopping, so take u and v from
+% the PUSCH DMRS of a 6-PRB allocation in the same subframe.
+ueU = ue;
+ueU.SeqGroup = 0;                                   % f_ss^PUSCH = f_ss^PUCCH
+[~, infoU] = ltePUSCHDRS(ueU, struct('PRBSet', (0:5).'));
+[~, infoV] = ltePUSCHDRS(ue,  struct('PRBSet', (0:5).'));
+u = infoU.SeqGroup(2);
+v = infoV.SeqIdx(2) * (mSc >= 72);
 end
 
 %% =====================================================================

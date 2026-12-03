@@ -26,20 +26,39 @@ function results = analyzeLteUplink(refName, rx, varargin)
 %        interference can be far stronger than the uplink), correlation with
 %        a slice of the known LTE waveform, which has much more gain.
 %        'syncOffset' skips the search.
-%     3. CFO: coarse from the preamble's repeated symbols, fine from the DMRS
-%        of the first subframes, then tracked per subframe
-%     4. per subframe: SC-FDMA demodulation, DMRS channel estimate, MMSE
-%        equalization, transform deprecoding, PUSCH and UL-SCH decoding,
-%        timing tracking (handles sample-clock drift over long captures)
+%     3. CFO: coarse from the preamble's repeated symbols (+-7.5 kHz) or, with
+%        waveform/manual sync, from the received slice times the conjugate
+%        reference (+-'cfoMaxHz'); fine from the DMRS of the first subframes
+%        (+-1 kHz, the DMRS are one slot apart), then tracked per subframe
+%     4. per subframe: SC-FDMA demodulation, IQ origin (DC) offset removal per
+%        slot, DMRS channel estimate, MMSE or ZF equalization, transform
+%        deprecoding, PUSCH and UL-SCH decoding, timing tracking (handles
+%        sample-clock drift over long captures)
 %
 %   Metrics (all against the reference, so data-aided and exact)
-%     EVM       RMS error of the equalized, deprecoded PUSCH symbols, as in
-%               TS 36.101 Annex F but without the EVM-window search
-%     SINR      -EVM in dB, the post-equalizer signal to (interference+noise)
+%     EVM       evmMode 'simple' (default, summary.evmPct): RMS error of the
+%               PUSCH data symbols after a ZF equalizer built from the DMRS
+%               channel estimate and after transform deprecoding (DMRS and
+%               SRS symbols excluded), IQ origin offset removed, one FFT
+%               window per symbol (toolbox CP fraction 0.55), error power
+%               summed over all analyzed subframes. ZF is used for EVM even
+%               when 'equalizer' is MMSE, so EVM is not shrunk by the MMSE
+%               bias. This is a receiver-side metric, NOT the TS 36.101
+%               Annex F transmitter EVM.
+%               evmMode 'annexF' (adds results.annexF): TS 36.101 Annex F:
+%               per slot, frequency-offset and IQ-origin-offset removal,
+%               data-aided ZF coefficients averaged over the slot (DMRS +
+%               data), EVM_l and EVM_h with the FFT window at the extremities
+%               of the window W (Table F.5.3-1/F.5.4-1, scaled to the FFT
+%               size), RMS over 20 slots, max(EVM_l, EVM_h). Transient
+%               exclusion periods are not applied.
+%     SINR      summary.sinrdB = -EVM in dB (simple mode, ZF): the post-equalizer
+%               signal to (interference + noise) ratio, unbiased.
 %     raw BER   hard decisions on the codeword bits before turbo decoding;
 %               the most sensitive measure of residual interference
 %     coded BER errors in the decoded transport blocks
 %     BLER      fraction of subframes whose transport-block CRC failed
+%     carrier leakage  removed IQ origin offset power relative to the signal (dBc)
 %   plus EVM per subframe (time) and per subcarrier (frequency), the
 %   constellation, and the received spectrum against the expected uplink.
 %
@@ -69,8 +88,14 @@ tStart = tic;
 %% ---------------- Reference: .json + .mat ----------------
 refFiles = resolveReference(refName);
 meta = jsondecode(fileread(refFiles.json));
-ref  = load(refFiles.mat, 'ue', 'pusch', 'grid', 'trBlocks', 'sfActive', ...
-    'sfShortened', 'preamble', 'gain');
+% ref.srs is not used here; note that its SeqGroup/SeqIdx hold only the last SRS
+% subframe's u/v (genLteUplink sets them per subframe).
+refVars = {'ue', 'pusch', 'grid', 'trBlocks', 'sfActive', 'sfShortened', 'preamble', 'gain'};
+if any(strcmp(who('-file', refFiles.mat), 'meta')), refVars{end+1} = 'meta'; end
+ref  = load(refFiles.mat, refVars{:});
+if opt.checkReference
+    checkReferenceFiles(meta, ref, refFiles);
+end
 refWave = [];                                 % the 4 bytes/sample reference, loaded only when needed
 
 fs       = double(meta.sampleRateHz);
@@ -129,7 +154,7 @@ skipSample = round(opt.skipMs * 1e-3 * fs);
 
 %% ---------------- Timing sync ----------------
 sync = struct('method', '', 'offset', NaN, 'metricdB', NaN, 'reliable', false, ...
-    'cfoCoarseHz', NaN, 'cfoHz', NaN);
+    'cfoCoarseHz', NaN, 'cfoHz', NaN, 'cfoWaveformHz', NaN);
 if ~isempty(opt.syncOffset)
     sync.method   = 'manual';
     sync.offset   = opt.syncOffset;
@@ -152,7 +177,23 @@ else
     if strcmp(method, 'waveform')
         chunkLen = round(opt.syncChunkMs * 1e-3 * fs);
         refWave = loadRefWaveform(refFiles.mat, refWave);
-        [sync.offset, sync.metricdB] = syncWaveform(x, refWave, skipSample, chunkLen, refLen);
+        [sync.offset, sync.metricdB] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, 1);
+        [cfoW, rhoW] = waveformCfo(x, refWave, skipSample, chunkLen, sync.offset, refLen, fs, opt.cfoMaxHz);
+        nSub = max(1, round(chunkLen / round(opt.syncSubblockUs * 1e-6 * fs)));
+        if sync.metricdB < opt.syncThresholddB + 10 && nSub > 1
+            % A CFO near a multiple of 1/syncChunkMs cancels the coherent correlation,
+            % and a wrong lag can then just pass the threshold. Also try short
+            % sub-blocks combined non-coherently (CFO tolerant) and keep the lag
+            % whose CFO-compensated correlation with the reference is higher.
+            [off2, met2] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, nSub);
+            [cfo2, rho2] = waveformCfo(x, refWave, skipSample, chunkLen, off2, refLen, fs, opt.cfoMaxHz);
+            if rho2 > rhoW
+                sync.offset = off2;
+                sync.metricdB = met2;
+                cfoW = cfo2;
+            end
+        end
+        sync.cfoWaveformHz = cfoW;
         sync.method   = 'waveform';
         sync.reliable = sync.metricdB >= opt.syncThresholddB;
     end
@@ -174,6 +215,17 @@ if ~isempty(opt.cfoHz)
 elseif opt.cfoCorrection && hasPreamble && strcmp(sync.method, 'preamble')
     cfo = preambleCfo(x, sync.offset, meta.preamble, fs);
     sync.cfoCoarseHz = cfo;
+elseif opt.cfoCorrection
+    % Waveform or manual sync: no preamble CFO. The DMRS estimate below only
+    % covers +-1 kHz, so first take a reference-aided coarse estimate.
+    if ~isnan(sync.cfoWaveformHz)
+        cfo = sync.cfoWaveformHz;
+    else
+        refWave = loadRefWaveform(refFiles.mat, refWave);
+        cfo = waveformCfo(x, refWave, skipSample, round(opt.syncChunkMs * 1e-3 * fs), ...
+            sync.offset, refLen, fs, opt.cfoMaxHz);
+    end
+    sync.cfoCoarseHz = cfo;
 end
 
 %% ---------------- Subframes to analyze ----------------
@@ -187,7 +239,14 @@ end
 
 ctx = struct('ue', ue, 'pusch', pusch, 'nPRB', nPRB, 'tbs', tbs, 'nSymSf', nSymSf, ...
     'sfLen', sfLen, 'fs', fs, 'Nfft', double(meta.lte.Nfft), 'grid', ref.grid, 'trBlocks', {ref.trBlocks}, ...
-    'sfShortened', ref.sfShortened, 'cec', channelEstimatorConfig(opt));
+    'sfShortened', ref.sfShortened, 'cec', channelEstimatorConfig(opt), ...
+    'removeIq', opt.removeIqOffset, 'dcGrid', [], 'af', []);
+% Resource grid of a unit DC offset after SC-FDMA demodulation (no RE is free
+% of it: with the half-subcarrier shift, DC falls between subcarriers).
+ctx.dcGrid = lteSCFDMADemodulate(ue, ones(sfLen, 1));
+if strcmpi(opt.evmMode, 'annexF')
+    ctx.af = annexFConfig(ue, fs, size(ref.grid, 1));
+end
 
 %% ---------------- Fine CFO and timing from the first subframes ----------------
 % The sync point can be far from where the analysis starts (a preamble late in a
@@ -205,7 +264,8 @@ if opt.cfoCorrection || opt.trackTiming
             if ref.sfActive(mm+1) && p >= 0
                 sfx = takeSubframe(x, p, sfLen, cfo, fs);
                 ue1 = ueFor(ctx, mm);
-                [dfHz, tau] = dmrsCfoTiming(ctx, lteSCFDMADemodulate(ue1, sfx), ue1);
+                g1  = removeIqOffset(ctx, lteSCFDMADemodulate(ue1, sfx), mm, sfx);
+                [dfHz, tau] = dmrsCfoTiming(ctx, g1, ue1);
                 cfoRes(end+1) = dfHz;             %#ok<AGROW>
                 tauList(end+1) = tau;             %#ok<AGROW>
                 nUsed = nUsed + 1;
@@ -232,20 +292,30 @@ cap = min(maxSf, ceil(nRx / sfLen) + 1);
 rec = struct('rxSample', zeros(cap, 1), 'loop', zeros(cap, 1), 'refSubframe', zeros(cap, 1), ...
     'evmPct', zeros(cap, 1), 'rawBitErrors', zeros(cap, 1), 'rawBits', zeros(cap, 1), ...
     'codedBitErrors', zeros(cap, 1), 'crcFail', false(cap, 1), 'cfoHz', zeros(cap, 1), ...
-    'timingSamples', zeros(cap, 1), 'tracked', false(cap, 1));
+    'timingSamples', zeros(cap, 1), 'tracked', false(cap, 1), ...
+    'carrierLeakagedBc', zeros(cap, 1));
 
 nSC = size(ref.grid, 1);
 scErr = zeros(nSC, 1);
 scRef = zeros(nSC, 1);
 symErrPow = 0; symRefPow = 0;
 hPow = 0; hCount = 0;
+dcPow = 0; dcSigPow = 0;                 % removed IQ origin offset power, signal power
+afEvm2 = zeros(0, 2);                     % Annex F: per-slot EVM^2, columns [EVM_l EVM_h]
+afDc = 0; afSig = 0;
 
 maxConst = opt.maxConstellationPoints;
 constEq  = complex(zeros(0, 1, 'single'));
 constRef = complex(zeros(0, 1, 'single'));
 
 % Timing tracker: second-order loop, so a constant sample-clock offset (a
-% timing ramp) is followed without lag. Rate in samples per sample = -ppm*1e-6.
+% timing ramp) is followed without lag. timingPos is where the signal sits
+% relative to its nominal position; driftRate is its slope in samples per rx
+% sample. Sign: positive = the signal arrives later and later, i.e. the rx
+% sample clock runs faster than the tx clock (rate = +ppm*1e-6).
+% Only the timing is tracked: the per-subcarrier frequency error of a sample
+% clock offset (ppm * f, 9 Hz at the band edge of 10 MHz for 2 ppm) is not
+% corrected, which limits EVM above about 10 ppm (3.5 % at 50 ppm, noise free).
 timingPos   = timing0;    % estimated timing (samples) relative to the sync point
 timingShift = timing0;    % integer part applied to the FFT window
 driftRate   = 0;
@@ -278,6 +348,12 @@ while k < maxSf
 
     sfx = takeSubframe(x, p, sfLen, cfo, fs);
     out = processSubframe(ctx, sfx, mm, opt);
+    if ~isempty(ctx.af)
+        af = annexFSubframe(ctx, sfx, mm);
+        afEvm2 = [afEvm2; af.evm2];       %#ok<AGROW>
+        afDc  = afDc + af.dcPow;
+        afSig = afSig + af.sigPow;
+    end
 
     k = k + 1;
     rec.rxSample(k)       = p;
@@ -290,6 +366,9 @@ while k < maxSf
     rec.crcFail(k)        = out.crcFail;
     rec.cfoHz(k)          = cfo;
     rec.timingSamples(k)  = timingShift + out.tau;
+    rec.carrierLeakagedBc(k) = 10*log10(out.dcPow / out.sigPow + eps);
+    dcPow    = dcPow + out.dcPow;
+    dcSigPow = dcSigPow + out.sigPow;
 
     symErrPow = symErrPow + out.errPow;
     symRefPow = symRefPow + out.refPow;
@@ -338,9 +417,10 @@ codedErr = sum(rec.codedBitErrors);
 summary = struct();
 summary.nSubframes       = k;
 summary.analyzedSec      = k * 1e-3;
+summary.evmMethod        = 'simple: ZF on DMRS estimate, PUSCH data REs, IQ offset removed (not TS 36.101 Annex F)';
 summary.evmPct           = 100 * evmRms;
 summary.evmdB            = 20*log10(evmRms);
-summary.sinrdB           = -20*log10(evmRms);
+summary.sinrdB           = -20*log10(evmRms);   % from the ZF EVM, so unbiased
 summary.evmPctMedian     = median(rec.evmPct);
 summary.evmPctWorst      = max(rec.evmPct);
 summary.rawBER           = rawErr / rawBits;
@@ -359,6 +439,8 @@ summary.cfoDriftHz       = rec.cfoHz(end) - rec.cfoHz(1);
 ok = rec.tracked;
 if nnz(ok) >= 10 && max(rec.rxSample(ok)) > min(rec.rxSample(ok))
     c = polyfit(double(rec.rxSample(ok)), rec.timingSamples(ok), 1);
+    % Slope of the timing over rx samples: positive = rx sample clock faster than
+    % the tx clock (the signal drifts later), negative = rx clock slower.
     summary.sampleClockOffsetPpm = 1e6 * c(1);
     summary.timingDriftSamples   = c(1) * (rec.rxSample(end) - rec.rxSample(1));
 else
@@ -366,6 +448,7 @@ else
     summary.timingDriftSamples   = NaN;
 end
 summary.trackedFraction = mean(ok);
+summary.carrierLeakagedBc = 10*log10(dcPow / dcSigPow + eps);   % removed IQ origin offset
 
 scIdx = find(scRef > 0);
 perSc = struct('subcarrier', scIdx - 1, ...
@@ -379,6 +462,9 @@ results.perSubframe.timeSec = rec.rxSample / fs;
 results.perSubcarrier = perSc;
 results.constellation = struct('equalized', constEq, 'reference', constRef, ...
     'modulation', pusch.Modulation);
+if ~isempty(ctx.af)
+    results.annexF = annexFSummary(afEvm2, afDc, afSig, ctx.af);
+end
 results.sync        = sync;
 results.rx          = rxInfo;
 results.reference   = struct('base', refFiles.base, 'json', refFiles.json, 'mat', refFiles.mat, ...
@@ -429,10 +515,13 @@ opt.syncMethod       = 'auto';   % 'auto' | 'preamble' | 'waveform'
 opt.syncOffset       = [];       % rx sample (0-based) where reference sample 0 sits; skips the search
 opt.syncThresholddB  = 16;       % correlation peak over its mean needed to trust the sync
 opt.syncChunkMs      = 1;        % received slice correlated against the waveform (longer = more gain, less CFO tolerance)
+opt.syncSubblockUs   = 125;      % if the coherent waveform correlation fails: sub-blocks combined non-coherently (CFO tolerant, ~+-4 kHz)
+opt.checkReference   = true;     % error if the .json, .mat and .fc32 of the reference are not from the same run
 
 % ---- CFO and timing tracking ----
 opt.cfoCorrection    = true;     % estimate and remove carrier frequency offset
 opt.cfoHz            = [];       % fixed CFO instead of estimating it (no tracking)
+opt.cfoMaxHz         = 7500;     % search range of the reference-aided coarse CFO (waveform/manual sync)
 opt.cfoInitSubframes = 20;       % subframes averaged for the initial DMRS CFO estimate
 opt.cfoLoopGain      = 0.05;     % per-subframe CFO tracking gain (0 = no tracking)
 opt.trackTiming      = true;     % follow sample-clock drift
@@ -441,8 +530,10 @@ opt.timingKi         = 0.05;     % timing loop, integral gain: learns the clock 
 opt.trackMaxEvmPct   = 50;       % freeze CFO/timing tracking on subframes worse than this
 
 % ---- Receiver ----
-opt.equalizer        = 'MMSE';   % 'MMSE' | 'ZF'
+opt.equalizer        = 'MMSE';   % 'MMSE' | 'ZF', for decoding (soft bits); EVM always uses ZF
 opt.chanEstFreqWindow = 13;      % DMRS averaging over subcarriers (odd, or 0 = toolbox default)
+opt.removeIqOffset   = true;     % estimate and remove the IQ origin (DC) offset per slot
+opt.evmMode          = 'simple'; % 'simple' | 'annexF' (adds results.annexF, TS 36.101 Annex F)
 
 % ---- Output ----
 opt.maxConstellationPoints = 2e5; % equalized symbols kept for the constellation plot
@@ -494,6 +585,10 @@ assert(any(strcmpi(opt.equalizer, {'MMSE', 'ZF'})), 'analyzeLteUplink:opt', ...
     'equalizer must be ''MMSE'' or ''ZF''.');
 assert(isNum(opt.chanEstFreqWindow) && (opt.chanEstFreqWindow == 0 || mod(opt.chanEstFreqWindow, 2) == 1), ...
     'analyzeLteUplink:opt', 'chanEstFreqWindow must be 0 or odd.');
+assert(any(strcmpi(opt.evmMode, {'simple', 'annexF'})), 'analyzeLteUplink:opt', ...
+    'evmMode must be ''simple'' or ''annexF''.');
+assert(isNum(opt.cfoMaxHz) && opt.cfoMaxHz > 0, 'analyzeLteUplink:opt', 'cfoMaxHz must be > 0.');
+assert(isNum(opt.syncSubblockUs) && opt.syncSubblockUs > 0, 'analyzeLteUplink:opt', 'syncSubblockUs must be > 0.');
 end
 
 %% =====================================================================
@@ -520,9 +615,48 @@ f.base = b;
 f.dir  = d;
 f.json = fullfile(d, [b '.json']);
 f.mat  = fullfile(d, [b '.mat']);
+f.fc32 = fullfile(d, [b '.fc32']);
 assert(isfile(f.json), 'analyzeLteUplink:ref', 'Missing %s', f.json);
 assert(isfile(f.mat), 'analyzeLteUplink:ref', ...
     'Missing %s. Regenerate with genLteUplink and saveMat true.', f.mat);
+end
+
+function checkReferenceFiles(meta, ref, f)
+% The .json, .mat and .fc32 must come from one genLteUplink run. A run that stops
+% with an error (e.g. genLteUplink:verify) after writing the .fc32 leaves a new
+% .fc32 next to the .json/.mat of an earlier run with the same name.
+hint = 'Regenerate the reference with genLteUplink, or pass ''checkReference'', false to skip this check.';
+if isfield(ref, 'meta')
+    m = ref.meta;
+    same = strcmp(char(m.generated), char(meta.generated)) && ...
+        double(m.nSamples) == double(meta.nSamples) && ...
+        abs(double(m.sampleRateHz) - double(meta.sampleRateHz)) <= 1e-6 * double(meta.sampleRateHz);
+    if ~same
+        error('analyzeLteUplink:staleRef', ...
+            ['%s and %s are from different genLteUplink runs (generated %s / %s, %d / %d samples, ' ...
+             '%.6g / %.6g Hz). %s'], f.json, f.mat, char(meta.generated), char(m.generated), ...
+            double(meta.nSamples), double(m.nSamples), double(meta.sampleRateHz), double(m.sampleRateHz), hint);
+    end
+else
+    warning('analyzeLteUplink:staleRef', '%s has no meta; cannot check that it matches %s.', f.mat, f.json);
+end
+if isfile(f.fc32)
+    dFc = dir(f.fc32);
+    dJs = dir(f.json);
+    if dFc.bytes ~= 8 * double(meta.nSamples)
+        error('analyzeLteUplink:staleRef', ...
+            '%s holds %d samples but %s describes %d. %s', f.fc32, dFc.bytes / 8, f.json, ...
+            double(meta.nSamples), hint);
+    end
+    % genLteUplink writes the .fc32 first and the .json last, so a .fc32 that is
+    % clearly newer than the .json was written by a later (failed) run.
+    if dFc.datenum > dJs.datenum + 60 / 86400
+        error('analyzeLteUplink:staleRef', ...
+            ['%s is newer than %s (%s vs %s): the .fc32 was rewritten by a run that did not ' ...
+             'write the .json/.mat (e.g. genLteUplink:verify failed). %s'], f.fc32, f.json, ...
+            dFc.date, dJs.date, hint);
+    end
+end
 end
 
 %% =====================================================================
@@ -540,9 +674,11 @@ metricdB = 10*log10(pk / mean(c(L:end)));
 offset = skipSample + (i - L);         % 0-based rx index of the first preamble sample
 end
 
-function [offset, metricdB] = syncWaveform(x, refWave, skipSample, chunkLen, refLen)
+function [offset, metricdB] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, nSub)
 % Find where a slice of the received signal sits in the (looped) reference.
-% Overlap-save cross-correlation against the whole reference.
+% Overlap-save cross-correlation against the whole reference. nSub > 1 splits
+% the slice into nSub sub-blocks whose correlations are added in power
+% (non-coherently): less gain, but a CFO up to ~1/(2*sub-block) is tolerated.
 n1 = skipSample + 1;
 n2 = min(numel(x), n1 + chunkLen - 1);
 c  = double(x(n1:n2));
@@ -550,13 +686,23 @@ Lc = numel(c);
 w  = [refWave(:); refWave(1:Lc-1)];    % cyclic extension so the slice may straddle the loop point
 nBlk = 2^nextpow2(max(4 * Lc, 2^20));
 step = nBlk - Lc + 1;
-C  = conj(fft(c, nBlk));
+edges = round(linspace(0, Lc, nSub + 1));
+C  = zeros(nBlk, nSub);
+for q = 1:nSub
+    cq = zeros(Lc, 1);
+    cq(edges(q)+1 : edges(q+1)) = c(edges(q)+1 : edges(q+1));
+    C(:, q) = conj(fft(cq, nBlk));
+end
 best = -Inf; bestLag = 0; sumPow = 0; nLag = 0;
 for s = 1:step:refLen
     blk = double(w(s : min(numel(w), s + nBlk - 1)));
-    r = ifft(fft(blk, nBlk) .* C);
+    F = fft(blk, nBlk);
     nValid = min(step, refLen - s + 1);
-    r = abs(r(1:nValid)).^2;
+    r = zeros(nValid, 1);
+    for q = 1:nSub
+        rq = ifft(F .* C(:, q));
+        r = r + abs(rq(1:nValid)).^2;
+    end
     [pk, i] = max(r);
     if pk > best
         best = pk;
@@ -567,6 +713,40 @@ for s = 1:step:refLen
 end
 metricdB = 10*log10(best / (sumPow / nLag));
 offset = skipSample - bestLag;         % rx index where reference sample 0 sits (may be negative)
+end
+
+function [cfo, rho] = waveformCfo(x, refWave, skipSample, chunkLen, offset, refLen, fs, maxHz)
+% Reference-aided coarse CFO: z = rx .* conj(reference) is a tone at the CFO
+% (times the channel); its spectral peak within +-maxHz, refined by parabolic
+% interpolation. The slice is moved forward until the reference there carries
+% signal (not the guard or a DTX subframe). rho is the CFO-compensated
+% normalized correlation (0..1) at this offset, to compare candidate offsets.
+refRms2 = mean(abs(double(refWave(refWave ~= 0))).^2);
+cfo = 0;
+rho = 0;
+for s0 = skipSample : chunkLen : min(numel(x) - chunkLen, skipSample + refLen)
+    ri = mod(s0 - offset + (0:chunkLen-1).', refLen) + 1;
+    r  = double(refWave(ri));
+    if mean(abs(r).^2) < 0.5 * refRms2
+        continue;
+    end
+    z  = double(x(s0 + (1:chunkLen))) .* conj(r);
+    nz = 2^nextpow2(16 * chunkLen);
+    Z  = abs(fft(z, nz)).^2;
+    f  = (0:nz-1).' * fs / nz;
+    f(f >= fs/2) = f(f >= fs/2) - fs;
+    Z(abs(f) > maxHz) = 0;
+    [~, i] = max(Z);
+    im = mod(i - 2, nz) + 1;  ip = mod(i, nz) + 1;
+    den = Z(im) - 2 * Z(i) + Z(ip);
+    d = 0;
+    if den < 0, d = 0.5 * (Z(im) - Z(ip)) / den; end
+    cfo = f(i) + d * fs / nz;
+    xc  = double(x(s0 + (1:chunkLen)));
+    rho = abs(sum(z .* exp(-1j * 2 * pi * cfo * (0:chunkLen-1).' / fs))) / ...
+        sqrt(sum(abs(xc).^2) * sum(abs(r).^2));
+    return;
+end
 end
 
 function cfo = preambleCfo(x, offset, pre, fs)
@@ -636,6 +816,9 @@ g     = lteSCFDMADemodulate(ue, sfx);
 nSymSf = ctx.nSymSf;
 txGrid = double(ctx.grid(:, m*nSymSf + (1:nSymSf)));
 
+% IQ origin (DC) offset, per slot (TS 36.101 6.5.2.1: removed before EVM)
+[g, out.dcPow, out.sigPow] = removeIqOffset(ctx, g, m, sfx);
+
 % CFO residual and timing from raw DMRS
 [out.cfoResHz, out.tau] = dmrsCfoTiming(ctx, g, ue);
 
@@ -647,8 +830,11 @@ end
 [ind, info] = ltePUSCHIndices(ue, pusch);
 rxRe = g(ind);
 hRe  = hest(ind);
+% ZF output for EVM, SINR and the constellation (unbiased); the selected
+% equalizer only feeds the decoder.
+zfRe = rxRe ./ hRe;
 if strcmpi(opt.equalizer, 'ZF')
-    eqRe = rxRe ./ hRe;
+    eqRe = zfRe;
 else
     eqRe = lteEqualizeMMSE(rxRe, hRe, max(nvar, 1e-12));
 end
@@ -657,12 +843,12 @@ out.hPow = mean(abs(hRe).^2);
 
 % Frequency-domain error per subcarrier (before transform deprecoding)
 [sc, ~] = ind2sub(size(g), ind);
-e2 = abs(eqRe - txRe).^2;
+e2 = abs(zfRe - txRe).^2;
 out.scErr = accumarray(sc, e2, [size(g, 1) 1]);
 out.scRef = accumarray(sc, abs(txRe).^2, [size(g, 1) 1]);
 
 % Constellation-domain symbols (after the DFT despreading)
-eqSym  = lteULDeprecode(eqRe, ctx.nPRB);
+eqSym  = lteULDeprecode(zfRe, ctx.nPRB);
 refSym = lteULDeprecode(txRe, ctx.nPRB);
 out.eqSym  = eqSym;
 out.refSym = refSym;
@@ -687,6 +873,176 @@ out.G = info.G;
 end
 
 %% =====================================================================
+function [g, dcPow, sigPow] = removeIqOffset(ctx, g, m, sfx)
+% IQ origin offset per slot: least-squares fit of a time-domain constant d,
+% whose demodulated grid is d*ctx.dcGrid, jointly with a per-subcarrier channel
+% that is constant over the slot (all transmitted REs of the reference are
+% known). Removed if ctx.removeIq; dcPow/sigPow give the carrier leakage.
+nSymSf = ctx.nSymSf;
+nSlot  = nSymSf / 2;
+half   = ctx.sfLen / 2;
+txGrid = double(ctx.grid(:, m*nSymSf + (1:nSymSf)));
+dcPow = 0;
+sigPow = 0;
+for s = 1:2
+    cols = (s-1)*nSlot + (1:nSlot);
+    d = estimateDc(g(:, cols), txGrid(:, cols), ctx.dcGrid(:, cols));
+    if ctx.removeIq
+        g(:, cols) = g(:, cols) - d * ctx.dcGrid(:, cols);
+    end
+    seg = sfx((s-1)*half + (1:half));
+    dcPow  = dcPow + abs(d)^2;
+    sigPow = sigPow + max(mean(abs(seg).^2) - abs(d)^2, eps);
+end
+end
+
+function d = estimateDc(G, X, D)
+% LS estimate of d in G = H(k).*X + d*D + noise, H(k) unknown per row (subcarrier):
+% project the channel term out of every row, then fit d.
+Ex = sum(abs(X).^2, 2);
+on = Ex > 0;
+Gp = G;
+Dp = D;
+Gp(on, :) = G(on, :) - (sum(conj(X(on, :)) .* G(on, :), 2) ./ Ex(on)) .* X(on, :);
+Dp(on, :) = D(on, :) - (sum(conj(X(on, :)) .* D(on, :), 2) ./ Ex(on)) .* X(on, :);
+d = sum(conj(Dp(:)) .* Gp(:)) / sum(abs(Dp(:)).^2);
+end
+
+%% =====================================================================
+function af = annexFConfig(ue, fs, nSC)
+% FFT window positions for the TS 36.101 Annex F EVM: for each SC-FDMA symbol the
+% window W (Table F.5.3-1 normal CP / F.5.4-1 extended CP, scaled to this FFT
+% size) is centred on the cyclic prefix; for the first symbol of a slot with
+% normal CP the first 16 samples (at 30.72 MS/s, scaled) of the CP are excluded.
+% start(l, 1) / start(l, 2) are the FFT start offsets into the CP for EVM_l / EVM_h,
+% i.e. delta_c + alpha - floor(W/2) and delta_c + floor(W/2).
+info = lteSCFDMAInfo(ue);
+N  = double(info.Nfft);
+cp = double(info.CyclicPrefixLengths(:)).';
+nSym = numel(cp);
+normalCP = ~isfield(ue, 'CyclicPrefixUL') || strcmpi(ue.CyclicPrefixUL, 'Normal');
+nrbList = [6 15 25 50 75 100];
+nfftNom = [128 256 512 1024 1536 2048];
+if normalCP
+    wNom = [5 12 32 66 102 136];
+else
+    wNom = [28 58 124 250 374 504];
+end
+i = find(nrbList == nSC / 12, 1);
+assert(~isempty(i), 'analyzeLteUplink:annexF', 'No Annex F window length for %d RB.', nSC / 12);
+W = round(wNom(i) * N / nfftNom(i));
+excl0 = round(16 * fs / 30.72e6);
+af = struct('N', N, 'cp', cp, 'nSym', nSym, 'nSC', nSC, 'W', W, 'fs', fs);
+af.start = zeros(nSym, 2);
+for l = 1:nSym
+    excl = 0;
+    if normalCP && cp(l) > min(cp)
+        excl = excl0;                         % first symbol of the slot
+    end
+    ws = excl + floor((cp(l) - excl - W) / 2);
+    af.start(l, :) = [ws, ws + W - 1];
+end
+af.symStart = [0, cumsum(cp(1:end-1) + N)];   % 0-based sample of each CP start
+af.tSym = (af.symStart + cp) / fs;              % start of the useful part, s
+af.k    = (0:nSC-1).' - nSC/2;                  % TS 36.211 5.6: frequency (k + 1/2)*15 kHz
+af.bins = mod(af.k, N) + 1;
+sfLen = af.symStart(end) + cp(end) + N;
+af.D = {afDemod(af, ones(sfLen, 1), 1), afDemod(af, ones(sfLen, 1), 2)};
+end
+
+function G = afDemod(af, sfx, e)
+% SC-FDMA demodulation with the FFT window at offset af.start(l, e) into the CP of
+% symbol l: remove the half-subcarrier shift, FFT, and compensate the linear phase
+% of the window offset (the exp(j*2*pi*f*dt) term of Annex F.4).
+G = zeros(af.nSC, af.nSym);
+n = (0:af.N-1).';
+for l = 1:af.nSym
+    so = af.start(l, e);
+    dl = so - af.cp(l);                       % window start relative to the end of the CP
+    seg = sfx(af.symStart(l) + so + (1:af.N));
+    y = fft(seg .* exp(-1j * pi * (dl + n) / af.N));
+    G(:, l) = y(af.bins) .* exp(-1j * 2 * pi * af.k * dl / af.N);
+end
+end
+
+function out = annexFSubframe(ctx, sfx, m)
+% TS 36.101 Annex F EVM of the PUSCH data in the two slots of subframe m, at both
+% window extremities. Per slot: frequency offset (linear phase over the symbols),
+% IQ origin offset, ZF coefficients time-averaged over the slot from the DMRS and
+% data symbols (data-aided), equalization, transform deprecoding, EVM (F.2).
+af = ctx.af;
+ue = ueFor(ctx, m);
+nSymSf = ctx.nSymSf;
+nSlot  = nSymSf / 2;
+half   = ctx.sfLen / 2;
+X = double(ctx.grid(:, m*nSymSf + (1:nSymSf)));
+dataMask = false(size(X));
+dataMask(ltePUSCHIndices(ue, ctx.pusch)) = true;
+eqMask = dataMask;
+eqMask(ltePUSCHDRSIndices(ue, ctx.pusch)) = true;   % SRS symbol not used
+out.evm2 = zeros(2, 2);                              % rows: slots, columns: [EVM_l EVM_h]
+out.dcPow = 0;
+out.sigPow = 0;
+for e = 1:2
+    G = afDemod(af, sfx, e);
+    for s = 1:2
+        cols = (s-1)*nSlot + (1:nSlot);
+        Gs = G(:, cols);
+        Xs = X(:, cols);
+        Xm = Xs .* eqMask(:, cols);
+        Dm = dataMask(:, cols);
+        % frequency offset of the slot: slope of the common phase over the symbols
+        H0 = sum(conj(Xm) .* Gs, 2) ./ max(sum(abs(Xm).^2, 2), eps);
+        ph = angle(sum(conj(H0 .* Xm) .* Gs, 1));
+        used = any(Xm ~= 0, 1);
+        t  = af.tSym(cols);
+        tc = t - mean(t(used));
+        pf = polyfit(tc(used), unwrap(ph(used)), 1);
+        Gs = Gs .* exp(-1j * pf(1) * tc);
+        % IQ origin offset
+        d  = estimateDc(Gs, Xs, af.D{e}(:, cols));
+        Gs = Gs - d * af.D{e}(:, cols);
+        % ZF equalizer from the slot average, then IDFT (transform deprecoding)
+        H  = sum(conj(Xm) .* Gs, 2) ./ max(sum(abs(Xm).^2, 2), eps);
+        Z  = Gs ./ H;
+        z  = lteULDeprecode(Z(Dm), ctx.nPRB);
+        i0 = lteULDeprecode(Xs(Dm), ctx.nPRB);
+        out.evm2(s, e) = sum(abs(z - i0).^2) / sum(abs(i0).^2);
+        if e == 1
+            seg = sfx((s-1)*half + (1:half));
+            out.dcPow  = out.dcPow + abs(d)^2;
+            out.sigPow = out.sigPow + max(mean(abs(seg).^2) - abs(d)^2, eps);
+        end
+    end
+end
+end
+
+function r = annexFSummary(evm2, dcPow, sigPow, af)
+% Annex F.6: RMS of the per-slot EVM over 20 slots, separately at both window
+% extremities, then the maximum. Reported over all analyzed slots and per
+% complete group of 20 consecutive analyzed slots.
+nSl = size(evm2, 1);
+r = struct();
+r.method = ['TS 36.101 Annex F: per-slot freq/IQ-offset removal, data-aided ZF over the slot, ' ...
+    'EVM_l/EVM_h at the window W extremities, RMS over slots, max(EVM_l, EVM_h); no transient exclusion'];
+r.windowW = af.W;
+r.fftStartOffsets = af.start;            % per symbol: [EVM_l EVM_h] FFT start into the CP (samples)
+r.nSlots = nSl;
+r.evmLPct = 100 * sqrt(mean(evm2(:, 1)));
+r.evmHPct = 100 * sqrt(mean(evm2(:, 2)));
+r.evmPct  = max(r.evmLPct, r.evmHPct);
+nG = floor(nSl / 20);
+r.evmPer20SlotsPct = zeros(nG, 1);
+for q = 1:nG
+    rows = (q-1)*20 + (1:20);
+    r.evmPer20SlotsPct(q) = 100 * sqrt(max(mean(evm2(rows, 1)), mean(evm2(rows, 2))));
+end
+r.evmWorst20SlotsPct = max([r.evmPer20SlotsPct; NaN]);
+r.perSlotEvmPct = 100 * sqrt(evm2);      % columns [EVM_l EVM_h]
+r.carrierLeakagedBc = 10*log10(dcPow / sigPow + eps);
+end
+
+%% =====================================================================
 function printReport(r)
 s = r.summary;
 fprintf('\nLTE uplink analysis: %s\n', ternary(isempty(r.rx.file), '<vector>', r.rx.file));
@@ -705,6 +1061,12 @@ fprintf('  EVM   %.2f%% (%.1f dB), median %.2f%%, worst subframe %.2f%%  ->  SIN
 fprintf('  raw BER   %.3e  (%d / %d bits, before decoding)\n', s.rawBER, s.rawBitErrors, s.rawBits);
 fprintf('  coded BER %.3e  (%d / %d bits)\n', s.codedBER, s.codedBitErrors, s.codedBits);
 fprintf('  BLER      %.3e  (%d / %d CRC fails)\n', s.BLER, s.nCrcFail, s.nSubframes);
+fprintf('  carrier leakage (removed IQ offset) %.1f dBc\n', s.carrierLeakagedBc);
+if isfield(r, 'annexF')
+    a = r.annexF;
+    fprintf('  Annex F EVM %.2f%% (EVM_l %.2f%%, EVM_h %.2f%%, W %d, %d slots, worst 20-slot %.2f%%)\n', ...
+        a.evmPct, a.evmLPct, a.evmHPct, a.windowW, a.nSlots, a.evmWorst20SlotsPct);
+end
 fprintf('  %.1f s\n', r.elapsedSec);
 end
 
