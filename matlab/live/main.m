@@ -22,10 +22,20 @@ clear cfg
 cfg.mode       = 'live';     % 'live' | 'record' | 'depth'
 cfg.backend    = 'x310';     % 'x310' | 'sim'
 
-%% ---------------- Reference uplink (genLteUplink) ----------------
-cfg.gen        = struct();   % overrides for genLteUplink, e.g. struct('mcs', 15, 'nPRB', 24, 'prbStart', 13)
-cfg.refName    = '';         % '' = genLteUplink's auto name from the overrides above; or a name/path
-cfg.regenerate = false;      % true = rebuild even if the reference exists (in matlab/UL/UL generated/)
+%% ---------------- Reference uplink ----------------
+% cfg.refName set   -> that file is used as is (error if it does not exist)
+% cfg.refName empty -> the uplink described by cfg.gen: an existing reference
+%                      with the same settings is reused, otherwise it is generated
+%                      (files in matlab/UL/UL generated/)
+cfg.refName = '';             % name in 'UL generated/' or a full path, e.g. 'lte_ul_50RB_prb1-48_mcs10_10fr'
+
+cfg.gen = struct();
+cfg.gen.NULRB    = 50;        % carrier: 6 | 15 | 25 | 50 | 75 | 100 RB (sets the sample rate; 75/100 need 10 GbE)
+cfg.gen.prbStart = 1;         % first PUSCH PRB (0-based)
+cfg.gen.nPRB     = 48;        % PUSCH PRBs, 2^a*3^b*5^c (..., 12, 15, 16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50)
+cfg.gen.mcs      = 10;        % 0-10 QPSK, 11-20 16QAM, 21-28 64QAM (see matlab/UL/PUSCH_MCS_table.md)
+cfg.gen.nFrames  = 10;        % 10 ms frames in one loop of the file
+% any other genLteUplink parameter can be added, e.g. cfg.gen.srsEnable = true;
 
 %% ---------------- X310 ----------------
 cfg.radio = X310Link.defaultConfig();

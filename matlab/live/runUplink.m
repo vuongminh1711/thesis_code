@@ -17,16 +17,7 @@ ulDir = fullfile(here, '..', 'UL');
 addpath(ulDir);
 
 %% ---------------- Reference uplink ----------------
-refBase = referenceBase(cfg, ulDir);
-if ~cfg.regenerate && isfile([refBase '.mat']) && ~referenceMatches([refBase '.mat'], cfg.gen)
-    % Not regenerated silently: earlier captures were made with the existing file
-    error('runUplink:refMismatch', ['%s was built with other settings than cfg.gen. ' ...
-        'Give the new settings their own cfg.refName, or set cfg.regenerate = true to overwrite it.'], refBase);
-end
-if cfg.regenerate || ~isfile([refBase '.mat'])
-    fprintf('Generating reference %s\n', refBase);
-    genLteUplink(cfg.gen, 'outFile', [refBase '.fc32'], 'plot', false);
-end
+refBase = selectReference(cfg, ulDir);
 S = load([refBase '.mat'], 'waveform', 'meta');
 fs = double(S.meta.sampleRateHz);
 fprintf('Reference %s: %.2f MS/s, loop %.1f ms\n', refBase, fs/1e6, 1e3*numel(S.waveform)/fs);
@@ -91,42 +82,142 @@ end
 end
 
 %% =====================================================================
-function base = referenceBase(cfg, ulDir)
-% Same naming as genLteUplink's auto name, built from its defaults + cfg.gen
-name = cfg.refName;
-if isempty(name)
-    g = genLteUplink('defaults');
-    f = fieldnames(cfg.gen);
-    for i = 1:numel(f), g.(f{i}) = cfg.gen.(f{i}); end
-    name = sprintf('lte_ul_%dRB_prb%d-%d_mcs%d_%dfr', g.NULRB, g.prbStart, ...
-        g.prbStart + g.nPRB - 1, g.mcs, g.nFrames);
+function base = selectReference(cfg, ulDir)
+% 1. cfg.refName set: that file, used as is. Missing -> error.
+% 2. cfg.refName empty: a reference in 'UL generated/' (or cfg.refDir) built with exactly the
+%    settings of cfg.gen (+ genLteUplink defaults for the rest) by the current
+%    genLteUplink.m is reused; otherwise one is generated. Its name follows from
+%    the settings, so the same settings always map to the same file, which is
+%    overwritten when it is outdated.
+genDir = fullfile(ulDir, 'UL generated');
+if isfield(cfg, 'refDir') && ~isempty(cfg.refDir), genDir = char(cfg.refDir); end   % optional other folder
+
+if ~isempty(cfg.refName)
+    name = char(cfg.refName);
+    [d, b, e] = fileparts(name);
+    if any(strcmpi(e, {'.fc32', '.json', '.mat'})), name = fullfile(d, b); end
+    if isempty(d)
+        base = fullfile(genDir, name);              % plain name: the generator's folder
+    else
+        base = name;                                % a path: used as is
+    end
+    missing = {};
+    for x = {'.mat', '.json'}
+        if ~isfile([base x{1}]), missing{end+1} = x{1}; end %#ok<AGROW>
+    end
+    if ~isempty(missing)
+        error('runUplink:refNotFound', ['Reference %s not found (missing %s). Check cfg.refName, ' ...
+            'or set cfg.refName = '''' to use cfg.gen.'], base, strjoin(missing, ', '));
+    end
+    fprintf('Reference (cfg.refName): %s\n', base);
+    return;
 end
-name = char(name);
-[d, b, e] = fileparts(name);
-if any(strcmpi(e, {'.fc32', '.json', '.mat'})), name = fullfile(d, b); end
-if isempty(d)
-    base = fullfile(ulDir, 'UL generated', name);   % plain name: the generator's folder
+
+want = fullGenConfig(cfg.gen);
+base = fullfile(genDir, referenceName(want));
+
+genTime = dir(which('genLteUplink')).datenum;
+hit = findReference(genDir, want, genTime);
+if ~isempty(hit)
+    base = hit;
+    fprintf('Reference (cfg.gen, existing): %s\n', base);
+    return;
+end
+
+if isfile([base '.mat'])
+    fprintf('Reference (cfg.gen): %s is outdated or was built differently: overwriting\n', base);
 else
-    base = name;                                    % a path: used as is
+    fprintf('Reference (cfg.gen): generating %s\n', base);
+end
+genLteUplink(want, 'outFile', [base '.fc32'], 'plot', false);
+end
+
+function g = fullGenConfig(gen)
+% genLteUplink defaults overridden by cfg.gen (parameter names are case-insensitive)
+g = genLteUplink('defaults');
+names = fieldnames(g);
+f = fieldnames(gen);
+for i = 1:numel(f)
+    k = find(strcmpi(names, f{i}), 1);
+    if isempty(k)
+        error('runUplink:cfg', 'cfg.gen.%s is not a genLteUplink parameter. Valid: %s', ...
+            f{i}, strjoin(names.', ', '));
+    end
+    g.(names{k}) = gen.(f{i});
+end
+g.outFile = '';
+end
+
+function name = referenceName(g)
+% genLteUplink's auto name, plus a tag of the other settings that differ from
+% the defaults, so different signals never share a file name.
+name = sprintf('lte_ul_%dRB_prb%d-%d_mcs%d_%dfr', g.NULRB, g.prbStart, ...
+    g.prbStart + g.nPRB - 1, g.mcs, g.nFrames);
+d = genLteUplink('defaults');
+extra = struct();
+for f = setdiff(signalFields(d), {'NULRB', 'prbStart', 'nPRB', 'mcs', 'nFrames'}, 'stable')
+    if ~sameValue(g.(f{1}), d.(f{1}))
+        extra.(f{1}) = g.(f{1});
+    end
+end
+if ~isempty(fieldnames(extra))
+    name = sprintf('%s_%s', name, shortHash(jsonencode(extra)));
 end
 end
 
-function tf = referenceMatches(matFile, gen)
-% true if every field of cfg.gen equals what the stored reference was built with
-S = load(matFile, 'cfg');
-tf = isfield(S, 'cfg');
-if ~tf, return; end
-names = fieldnames(S.cfg);
-f = fieldnames(gen);
-for i = 1:numel(f)
-    k = find(strcmpi(names, f{i}), 1);            % genLteUplink names are case-insensitive
-    if isempty(k), tf = false; return; end
-    stored = S.cfg.(names{k});
-    want   = gen.(f{i});
-    same = isequal(stored, want) || ...
-        ((ischar(stored) || isstring(stored)) && (ischar(want) || isstring(want)) && strcmpi(stored, want));
-    if ~same, tf = false; return; end
+function hit = findReference(genDir, want, genTime)
+% newest .mat in genDir made by the current generator with the same signal settings
+hit = '';
+if ~isfolder(genDir), return; end
+files = dir(fullfile(genDir, '*.mat'));
+files = files([files.datenum] >= genTime);          % older files: the generator changed since
+[~, order] = sort([files.datenum], 'descend');
+for f = files(order).'
+    p = fullfile(f.folder, f.name);
+    base = p(1:end-4);
+    if ~isfile([base '.json']), continue; end
+    vars = who('-file', p);
+    if ~ismember('cfg', vars) || ~ismember('waveform', vars), continue; end
+    S = load(p, 'cfg');
+    if sameSignal(S.cfg, want)
+        hit = base;
+        return;
+    end
 end
+end
+
+function tf = sameSignal(a, b)
+for f = signalFields(b)
+    if ~isfield(a, f{1}) || ~sameValue(a.(f{1}), b.(f{1}))
+        tf = false;
+        return;
+    end
+end
+tf = true;
+end
+
+function f = signalFields(g)
+% genLteUplink parameters that change the waveform (not output or check options)
+f = setdiff(fieldnames(g).', {'outFile', 'saveJson', 'saveMat', 'verify', 'plot', 'centerFreqHz'}, 'stable');
+end
+
+function tf = sameValue(a, b)
+if (ischar(a) || isstring(a)) && (ischar(b) || isstring(b))
+    tf = strcmpi(a, b);
+elseif isempty(a) && isempty(b)
+    tf = true;
+else
+    tf = (isnumeric(a) || islogical(a)) && (isnumeric(b) || islogical(b)) && isequal(double(a), double(b));
+end
+end
+
+function h = shortHash(s)
+% FNV-1a, 32 bit, as 8 hex digits: a stable tag for a settings string
+h = uint64(2166136261);
+for c = double(char(s))
+    h = mod(bitxor(h, uint64(c)) * uint64(16777619), uint64(2^32));
+end
+h = lower(dec2hex(h, 8));
 end
 
 function x = captureChecked(link, n)

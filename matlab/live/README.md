@@ -39,19 +39,24 @@ All transmitting and receiving happens in one MATLAB program, because only one p
 
 ## Which reference is used
 
-You do not have to give a file name. The reference (the uplink to transmit and to measure against) is chosen from two settings in `main.m`:
+The reference is the uplink that is transmitted and measured against. `main.m` chooses it in this order:
 
-| `cfg.gen` | `cfg.refName` | Reference used |
-|---|---|---|
-| `struct()` (default) | `''` (default) | genLteUplink defaults: `../UL/UL generated/lte_ul_50RB_prb1-48_mcs10_10fr` |
-| e.g. `struct('mcs', 15, 'nPRB', 24, 'prbStart', 13)` | `''` | The name genLteUplink would give those settings: `lte_ul_50RB_prb13-36_mcs15_10fr` |
-| anything | a name, e.g. `'ibfd_test1'` | `../UL/UL generated/ibfd_test1` |
-| anything | a path, e.g. `'/data/ref/ibfd_test1'` | that path (extension optional) |
+1. **`cfg.refName` is set:** that file is used as is, with no other checks. Give a name in `../UL/UL generated/` (e.g. `'lte_ul_50RB_prb1-48_mcs10_10fr'`) or a full path; the extension is optional. If the `.mat` or `.json` is missing, the run stops with `runUplink:refNotFound`.
+2. **`cfg.refName` is empty (`''`):** the uplink is described by `cfg.gen`:
+   ```matlab
+   cfg.gen.NULRB    = 50;    % carrier in RB (sets the sample rate)
+   cfg.gen.prbStart = 1;     % first PUSCH PRB
+   cfg.gen.nPRB     = 48;    % number of PUSCH PRBs
+   cfg.gen.mcs      = 10;
+   cfg.gen.nFrames  = 10;    % frames in one loop
+   cfg.gen.srsEnable = true; % optional: any other genLteUplink parameter
+   ```
+   - `../UL/UL generated/` is searched for a reference with exactly these settings (all other genLteUplink parameters at their defaults). If one is found, it is used and nothing is generated.
+   - If none is found, one is generated.
+   - To keep references in another folder, add `cfg.refDir = '<folder>'` to `main.m`.
+   - Only references made by the current `genLteUplink.m` count. After the generator is changed, older files are not reused.
 
-- If the reference does not exist yet, it is generated with `cfg.gen` the first time.
-- If it exists but was built with settings that differ from `cfg.gen`, the run stops with an error and nothing is overwritten. Earlier captures were measured against that file. Give the new settings their own `cfg.refName`, or set `cfg.regenerate = true` to overwrite on purpose.
-- To reuse an existing file as it is, set `cfg.refName` and leave `cfg.gen = struct()`.
-- The auto name only contains bandwidth, PRBs, MCS and frames. When you change anything else (SRS, hopping, seed, ...), give the reference its own `cfg.refName`.
+**File names:** a generated reference gets genLteUplink's usual name, `lte_ul_<RB>RB_prb<first>-<last>_mcs<N>_<frames>fr`. If any other setting differs from the defaults (SRS, hopping, seed, ...), a short tag of those settings is appended, e.g. `lte_ul_50RB_prb1-48_mcs10_10fr_3fa91c02`. The same settings therefore always give the same name, and different signals never share one. If that file already exists but is outdated (older generator), it is overwritten; captures recorded against the old version then no longer match it.
 
 ## Modes
 
@@ -111,7 +116,7 @@ Set `cfg.backend = 'sim'`. `cfg.sim` sets the impairments: `cfoHz`, `snrdB`, `in
 
 ## First run on the X310
 
-1. Short reference (`cfg.gen = struct('nFrames', 2)` with its own `cfg.refName`), low gains, attenuators between the ports.
+1. Short reference (`cfg.gen.nFrames = 2`), low gains, attenuators between the ports.
 2. `record` mode first, 1 s. In the analysis:
    - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink has gaps, which show as EVM/BLER spikes. Look for `U` in the console.
    - **Loop boundary:** if the repeat adds or drops samples where the loop restarts, subframes right after each restart fail. They are spaced by the reference length (21 ms for 2 frames).
@@ -125,7 +130,8 @@ Set `cfg.backend = 'sim'`. `cfg.sim` sets the impairments: `cfoHz`, `snrdB`, `in
 | "dropped samples" on every snapshot | 1 GbE or the PC cannot keep up: shorter snapshots, close other programs, check the network settings |
 | "no sync" | Uplink buried: canceller off or not converged, TX gain too low, wrong frequency |
 | "RX near full scale" | Lower `rxGain` or add attenuation; clipping ruins EVM |
-| `runUplink:refMismatch` | `cfg.gen` differs from the stored reference: new `cfg.refName` or `cfg.regenerate = true` |
+| `runUplink:refNotFound` | `cfg.refName` points to a file that does not exist: fix the name, or set `cfg.refName = ''` to use `cfg.gen` |
+| `runUplink:cfg` naming a `cfg.gen` field | Not a genLteUplink parameter (the message lists the valid ones) |
 | EVM spikes that come and go | TX underruns while MATLAB analyzes (see "First run") |
 
 ## Limitations
