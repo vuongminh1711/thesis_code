@@ -84,12 +84,12 @@ end
 %% =====================================================================
 function base = selectReference(cfg, ulDir)
 % 1. cfg.refName set: that file, used as is. Missing -> error.
-% 2. cfg.refName empty: a reference in 'UL generated/' (or cfg.refDir) built with exactly the
+% 2. cfg.refName empty: a reference in 'UL_generated/' (or cfg.refDir) built with exactly the
 %    settings of cfg.gen (+ genLteUplink defaults for the rest) by the current
 %    genLteUplink.m is reused; otherwise one is generated. Its name follows from
 %    the settings, so the same settings always map to the same file, which is
 %    overwritten when it is outdated.
-genDir = fullfile(ulDir, 'UL generated');
+genDir = fullfile(ulDir, 'UL_generated');
 if isfield(cfg, 'refDir') && ~isempty(cfg.refDir), genDir = char(cfg.refDir); end   % optional other folder
 
 if ~isempty(cfg.refName)

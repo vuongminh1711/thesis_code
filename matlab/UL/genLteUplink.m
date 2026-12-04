@@ -196,7 +196,7 @@ outFile = cfg.outFile;
 if isempty(outFile)
     name = sprintf('lte_ul_%dRB_prb%d-%d_mcs%d_%dfr', cfg.NULRB, cfg.prbStart, ...
         cfg.prbStart + cfg.nPRB - 1, cfg.mcs, cfg.nFrames);
-    outFile = fullfile(pwd, 'UL generated', [name '.fc32']);
+    outFile = fullfile(pwd, 'UL_generated', [name '.fc32']);
 end
 outFile = char(outFile);
 [outDir, baseName] = fileparts(outFile);
@@ -379,7 +379,7 @@ cfg.targetdBFS      = -1;        % peak (or RMS of the active LTE part) relative
 % ---- Output ----
 cfg.centerFreqHz    = 763e6;     % metadata only; the file is complex baseband
 cfg.rngSeed         = 1;         % payload RNG seed; [] = use the global stream
-cfg.outFile         = '';        % '' = auto name under './UL generated/'
+cfg.outFile         = '';        % '' = auto name under './UL_generated/'
 cfg.saveJson        = true;
 cfg.saveMat         = true;
 

@@ -41,7 +41,7 @@ All transmitting and receiving happens in one MATLAB program, because only one p
 
 The reference is the uplink that is transmitted and measured against. `main.m` chooses it in this order:
 
-1. **`cfg.refName` is set:** that file is used as is, with no other checks. Give a name in `../UL/UL generated/` (e.g. `'lte_ul_50RB_prb1-48_mcs10_10fr'`) or a full path; the extension is optional. If the `.mat` or `.json` is missing, the run stops with `runUplink:refNotFound`.
+1. **`cfg.refName` is set:** that file is used as is, with no other checks. Give a name in `../UL/UL_generated/` (e.g. `'lte_ul_50RB_prb1-48_mcs10_10fr'`) or a full path; the extension is optional. If the `.mat` or `.json` is missing, the run stops with `runUplink:refNotFound`.
 2. **`cfg.refName` is empty (`''`):** the uplink is described by `cfg.gen`:
    ```matlab
    cfg.gen.NULRB    = 50;    % carrier in RB (sets the sample rate)
@@ -51,7 +51,7 @@ The reference is the uplink that is transmitted and measured against. `main.m` c
    cfg.gen.nFrames  = 10;    % frames in one loop
    cfg.gen.srsEnable = true; % optional: any other genLteUplink parameter
    ```
-   - `../UL/UL generated/` is searched for a reference with exactly these settings (all other genLteUplink parameters at their defaults). If one is found, it is used and nothing is generated.
+   - `../UL/UL_generated/` is searched for a reference with exactly these settings (all other genLteUplink parameters at their defaults). If one is found, it is used and nothing is generated.
    - If none is found, one is generated.
    - To keep references in another folder, add `cfg.refDir = '<folder>'` to `main.m`.
    - Only references made by the current `genLteUplink.m` count. After the generator is changed, older files are not reused.
@@ -68,15 +68,15 @@ Loops the uplink and repeats: capture `cfg.live.snapshotMs` (40 ms) from RF1, an
 - Every snapshot is synced on its own. A snapshot that contains the preamble syncs on it; otherwise it syncs on the LTE waveform.
 - A snapshot with dropped samples is skipped (a gap would break timing and give a wrong EVM).
 - When the uplink is buried (canceller off, gain too low) the status shows "no sync" and the loop keeps going.
-- Console: one line per snapshot with RX level, EVM, SINR, raw BER, BLER, carrier leakage and CFO. Set `cfg.live.quiet = false` for the full analyzer report.
+- Console: one line per snapshot with RX level, EVM, SINR, raw BER, BLER, carrier leakage and CFO, plus a `TX gap` line when the uplink paused between loops (also in the history, `txGapMs`). Set `cfg.live.quiet = false` for the full analyzer report.
 - Dashboard: EVM and SINR per snapshot, raw BER and BLER per snapshot, the latest constellation, and the latest RF1 spectrum. The title shows the running total BLER.
-- `cfg.live.recordDir`: if set, every analyzed snapshot is also saved there as `.fc32` + `.json`.
+- `cfg.live.recordDir`: if set, every analyzed snapshot is also saved there as `.fc32` + `.json`. With `cfg.live.recordOverwrite = true` (default) each run first deletes the `snap_*` files of the previous run, so the folder only holds the latest run.
 
 ### `record`: capture for offline analysis
 
 Loops the uplink, waits `cfg.record.settleSec`, captures `cfg.record.seconds` (1 s by default) of continuous samples, saves them and analyzes the file with plots.
 
-- Output: `../UL/UL generated/captures/rx_<date>_<time>.fc32` + `.json` (radio settings, reference, time), and the analysis `_analysis.mat/.json` next to it. The folder is git-ignored.
+- Output: `../UL/UL_generated/captures/rx_<date>_<time>.fc32` + `.json` (radio settings, reference, time). The analysis is not saved; set `cfg.analysis.saveResults = true` to write `_analysis.mat/.json` next to it. The folder is git-ignored.
 - 1 s is 15.36 M samples, 123 MB as fc32, held in memory during the capture.
 - Analyze again later with any options:
   ```matlab
@@ -118,9 +118,9 @@ Set `cfg.backend = 'sim'`. `cfg.sim` sets the impairments: `cfoHz`, `snrdB`, `in
 
 1. Short reference (`cfg.gen.nFrames = 2`), low gains, attenuators between the ports.
 2. `record` mode first, 1 s. In the analysis:
-   - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink has gaps, which show as EVM/BLER spikes. Look for `U` in the console.
-   - **Loop boundary:** if the repeat adds or drops samples where the loop restarts, subframes right after each restart fail. They are spaced by the reference length (21 ms for 2 frames).
-3. Then `live` mode. Compare a run with `cfg.live.pauseSec = 5`: if the numbers improve, the analysis is starving TX.
+   - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink pauses, so far always where the loop restarts (1-7 ms of silence seen in live snapshots). The analyzer re-syncs on the next preamble and prints `TX gap of ... ms`; the gap is not counted in EVM/BLER, but the last subframe before it can show a few % EVM from the TX stopping. Look also for `U` in the console.
+   - **Gaps inside a loop** (samples lost elsewhere) are not re-synced: they still show as EVM/BLER spikes from that point on.
+3. Then `live` mode. Compare a run with `cfg.live.pauseSec = 5`: if the `TX gap` lines disappear, the analysis is starving TX. (EVM/BLER no longer change with gaps between loops, since the analyzer re-syncs across them.)
 
 ## Troubleshooting
 

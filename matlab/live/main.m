@@ -26,8 +26,8 @@ cfg.backend    = 'x310';     % 'x310' | 'sim'
 % cfg.refName set   -> that file is used as is (error if it does not exist)
 % cfg.refName empty -> the uplink described by cfg.gen: an existing reference
 %                      with the same settings is reused, otherwise it is generated
-%                      (files in matlab/UL/UL generated/)
-cfg.refName = '';             % name in 'UL generated/' or a full path, e.g. 'lte_ul_50RB_prb1-48_mcs10_10fr'
+%                      (files in matlab/UL/UL_generated/)
+cfg.refName = '';             % name in 'UL_generated/' or a full path, e.g. 'lte_ul_50RB_prb1-48_mcs10_10fr'
 
 cfg.gen = struct();
 cfg.gen.NULRB    = 50;        % carrier: 6 | 15 | 25 | 50 | 75 | 100 RB (sets the sample rate; 75/100 need 10 GbE)
@@ -44,7 +44,7 @@ cfg.radio.centerFreqHz  = 763e6;        % Hz, TX and RX; same as the AWG downlin
 cfg.radio.clockSource   = 'Internal';   % 'External' when the 10 MHz is shared with the AWG
 cfg.radio.txChannel     = 1;            % 1 = RF0 (slot A, TX/RX port) transmits the uplink
 cfg.radio.rxChannel     = 2;            % 2 = RF1 (slot B) receives after the canceller
-cfg.radio.rxAntennaPort = 'RX2';        % RF1 input: 'RX2' | 'TX/RX'
+cfg.radio.rxAntennaPort = 'TX/RX';        % RF1 input: 'RX2' | 'TX/RX'
 cfg.radio.txGain        = 10;           % dB; start low, raise while watching the RX level
 cfg.radio.rxGain        = 15;           % dB; lower if the console warns "RX near full scale"
 % sample rate and samplesPerFrame (1 ms) follow the reference: 15.36 MS/s for 50 RB, 7.68 MS/s for 25 RB
@@ -56,16 +56,17 @@ cfg.sim = SimLink.defaultConfig();
 cfg.analysis = struct('evmMode', 'simple', 'equalizer', 'MMSE');
 
 %% ---------------- Mode: live ----------------
-cfg.live.snapshotMs   = 40;     % per snapshot; analysis takes ~50x real time
+cfg.live.snapshotMs   = 120;     % per snapshot; analysis takes ~50x real time
 cfg.live.maxSnapshots = Inf;    % Inf = until the figure is closed
 cfg.live.pauseSec     = 0;
-cfg.live.recordDir    = '';     % e.g. fullfile(fileparts(which('genLteUplink')), 'UL generated', 'snapshots')
+cfg.live.recordDir    = '/home/dawn/Documents/thesis/thesis_code/matlab/live/snapshots';
+cfg.live.recordOverwrite = true; % true = each run first deletes the snap_* files of the previous run in recordDir
 cfg.live.quiet        = true;   % one line per snapshot instead of the full report
 
 %% ---------------- Mode: record ----------------
 cfg.record.seconds   = 1;       % contiguous capture length (1 s = 123 MB as fc32)
 cfg.record.settleSec = 1;       % wait after TX start (canceller convergence)
-cfg.record.dir       = fullfile(fileparts(mfilename('fullpath')), '..', 'UL', 'UL generated', 'captures');
+cfg.record.dir       = '/home/dawn/Documents/thesis/thesis_code/matlab/live/captures';     % e.g. fullfile(fileparts(mfilename('fullpath')), '..', 'UL', 'UL_generated', 'captures')
 cfg.record.name      = '';      % '' = rx_<date>_<time>
 cfg.record.analyze   = true;    % run analyzeLteUplink on the file afterwards
 

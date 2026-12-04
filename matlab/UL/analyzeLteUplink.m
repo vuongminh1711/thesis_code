@@ -14,7 +14,7 @@ function results = analyzeLteUplink(refName, rx, varargin)
 %     opts = analyzeLteUplink('defaults')               % all options with defaults
 %
 %   refName  Base name of the genLteUplink output, e.g.
-%            'lte_ul_50RB_prb13-36_mcs10_500fr'. Looked up in 'UL generated/'
+%            'lte_ul_50RB_prb13-36_mcs10_500fr'. Looked up in 'UL_generated/'
 %            next to this file. A path (with or without .fc32/.json/.mat)
 %            also works. The .json and the .mat must both exist.
 %   rx       Received signal: path to an interleaved complex float32 file
@@ -113,8 +113,8 @@ hasPreamble = isfield(meta, 'preamble') && isfield(meta.preamble, 'enable') && m
 
 %% ---------------- Received signal ----------------
 if ischar(rx) || isstring(rx)
-    rxFile = char(rx);
-    assert(isfile(rxFile), 'analyzeLteUplink:io', 'Received file not found: %s', rxFile);
+    rxFile = strtrim(char(rx));   % a stray space from copy-paste would make the path relative
+    assert(isfile(rxFile), 'analyzeLteUplink:io', 'Received file not found: ''%s''', rxFile);
     x = readFc32(rxFile);
 else
     rxFile = '';
@@ -228,11 +228,24 @@ elseif opt.cfoCorrection
     sync.cfoCoarseHz = cfo;
 end
 
+%% ---------------- Loop starts ----------------
+% Ref subframe m of loop r starts at rx sample  loopStart(r) + lteStart + m*sfLen.
+% Without a pause in the transmission loopStart(r) = offset + r*refLen. A TX that
+% pauses between loops (e.g. transmitRepeat refilling late) shifts every later loop
+% by the pause; with one sync point all subframes after it would be misplaced
+% (raw BER 0.5, EVM of thousands of %). With resyncLoops every preamble in the
+% capture anchors its own loop, and the pauses are reported as TX gaps.
+[loops, refWave] = findLoopStarts(x, sync, opt, hasPreamble, ref.preamble, refFiles.mat, ...
+    refWave, skipSample, refLen, sfLen, fs, nRx);
+sync.loops = loops;
+
 %% ---------------- Subframes to analyze ----------------
-% Ref subframe m of loop r starts at rx sample  offset + r*refLen + lteStart + m*sfLen.
-r0 = floor((skipSample - sync.offset - lteStart) / refLen);
+r0 = loops.loop(1) + floor((skipSample - loops.start(1) - lteStart) / refLen);
+if loops.resynced
+    r0 = max(r0, loops.loop(1));       % nothing before the first measured loop start
+end
 m0 = 0;
-while subframeStart(sync.offset, r0, m0) < skipSample
+while subframeStart(r0, m0) < skipSample
     m0 = m0 + 1;
     if m0 == nSfRef, m0 = 0; r0 = r0 + 1; end
 end
@@ -259,9 +272,9 @@ if opt.cfoCorrection || opt.trackTiming
     for pass = 1:3
         rr = r0; mm = m0; nUsed = 0; cfoRes = []; tauList = [];
         while nUsed < opt.cfoInitSubframes
-            p = subframeStart(sync.offset, rr, mm) + timing0;
+            p = subframeStart(rr, mm) + timing0;
             if p + sfLen > nRx, break; end
-            if ref.sfActive(mm+1) && p >= 0
+            if ref.sfActive(mm+1) && p >= 0 && insideLoop(rr, mm)
                 sfx = takeSubframe(x, p, sfLen, cfo, fs);
                 ue1 = ueFor(ctx, mm);
                 g1  = removeIqOffset(ctx, lteSCFDMADemodulate(ue1, sfx), mm, sfx);
@@ -325,15 +338,26 @@ rr = r0; mm = m0;
 % How many PUSCH subframes fit in the received signal (for the progress line)
 nExpect = 0;
 [r2, m2] = deal(r0, m0);
-while nExpect < maxSf && subframeStart(sync.offset + timing0, r2, m2) + sfLen <= nRx
-    nExpect = nExpect + ref.sfActive(m2+1);
+while nExpect < maxSf && subframeStart(r2, m2) + timing0 + sfLen <= nRx
+    nExpect = nExpect + (ref.sfActive(m2+1) && insideLoop(r2, m2));
     [r2, m2] = nextSubframe(r2, m2, nSfRef);
 end
 fprintf('Analyzing %s against %s: %d PUSCH subframes\n', ...
     ternary(isempty(rxFile), '<vector>', rxFile), refFiles.base, nExpect);
 tLoop = tic;
+curLoop = NaN;
 while k < maxSf
-    pNom = subframeStart(sync.offset, rr, mm);
+    pNom = subframeStart(rr, mm);
+    if rr ~= curLoop
+        % A measured loop start already contains the timing drift up to there:
+        % restart the timing estimate from it (the drift rate is kept).
+        if ~isnan(curLoop) && loopMeasured(rr)
+            timingPos = timing0;
+            timingShift = timing0;
+            pNomLast = NaN;
+        end
+        curLoop = rr;
+    end
     if opt.trackTiming && ~isnan(pNomLast)
         timingPos = timingPos + driftRate * (pNom - pNomLast);   % predict across the gap
         timingShift = round(timingPos);
@@ -341,7 +365,7 @@ while k < maxSf
     pNomLast = pNom;
     p = pNom + timingShift;
     if p + sfLen > nRx, break; end
-    if ~ref.sfActive(mm+1) || p < 0
+    if ~ref.sfActive(mm+1) || p < 0 || ~insideLoop(rr, mm)
         [rr, mm] = nextSubframe(rr, mm, nSfRef);
         continue;
     end
@@ -448,6 +472,11 @@ else
     summary.timingDriftSamples   = NaN;
 end
 summary.trackedFraction = mean(ok);
+% Pauses in the transmission between loops (more than ~1 us off a seamless loop)
+g = loops.gapSamples(isfinite(loops.gapSamples));
+g = g(abs(g) > 16);
+summary.nTxGaps  = numel(g);
+summary.txGapMs  = 1e3 * g(:).' / fs;
 summary.carrierLeakagedBc = 10*log10(dcPow / dcSigPow + eps);   % removed IQ origin offset
 
 scIdx = find(scRef > 0);
@@ -498,8 +527,30 @@ if nargout == 0
     clear results
 end
 
-    function p = subframeStart(offset, r, m)
-        p = offset + r * refLen + lteStart + m * sfLen;
+    function p = subframeStart(r, m)
+        p = loopStart(r) + lteStart + m * sfLen;
+    end
+
+    function s0 = loopStart(r)
+        % rx sample of reference sample 0 in loop r; seamless outside the table
+        j = r - loops.loop(1) + 1;
+        if j < 1
+            s0 = loops.start(1) + (r - loops.loop(1)) * refLen;
+        elseif j > numel(loops.loop)
+            s0 = loops.start(end) + (r - loops.loop(end)) * refLen;
+        else
+            s0 = loops.start(j);
+        end
+    end
+
+    function ok = insideLoop(r, m)
+        % false if the next loop starts before this subframe ends (samples lost)
+        ok = subframeStart(r, m) + sfLen <= loopStart(r + 1);
+    end
+
+    function tf = loopMeasured(r)
+        j = r - loops.loop(1) + 1;
+        tf = j >= 1 && j <= numel(loops.loop) && ~strcmp(loops.how{j}, 'extrapolated');
     end
 end
 
@@ -516,6 +567,7 @@ opt.syncOffset       = [];       % rx sample (0-based) where reference sample 0 
 opt.syncThresholddB  = 16;       % correlation peak over its mean needed to trust the sync
 opt.syncChunkMs      = 1;        % received slice correlated against the waveform (longer = more gain, less CFO tolerance)
 opt.syncSubblockUs   = 125;      % if the coherent waveform correlation fails: sub-blocks combined non-coherently (CFO tolerant, ~+-4 kHz)
+opt.resyncLoops      = true;     % re-sync on the preamble at every loop of the reference: a pause in the TX between loops then costs no subframes and is reported (summary.txGapMs)
 opt.checkReference   = true;     % error if the .json, .mat and .fc32 of the reference are not from the same run
 
 % ---- CFO and timing tracking ----
@@ -538,7 +590,7 @@ opt.evmMode          = 'simple'; % 'simple' | 'annexF' (adds results.annexF, TS 
 % ---- Output ----
 opt.maxConstellationPoints = 2e5; % equalized symbols kept for the constellation plot
 opt.plot             = true;
-opt.saveResults      = true;     % <rx>_analysis.mat/.json next to the received file
+opt.saveResults      = true;    % true = write <rx>_analysis.mat/.json next to the received file
 opt.progressEvery    = 500;      % progress line every N subframes
 end
 
@@ -589,18 +641,20 @@ assert(any(strcmpi(opt.evmMode, {'simple', 'annexF'})), 'analyzeLteUplink:opt', 
     'evmMode must be ''simple'' or ''annexF''.');
 assert(isNum(opt.cfoMaxHz) && opt.cfoMaxHz > 0, 'analyzeLteUplink:opt', 'cfoMaxHz must be > 0.');
 assert(isNum(opt.syncSubblockUs) && opt.syncSubblockUs > 0, 'analyzeLteUplink:opt', 'syncSubblockUs must be > 0.');
+assert(isscalar(opt.resyncLoops) && (islogical(opt.resyncLoops) || isnumeric(opt.resyncLoops)), ...
+    'analyzeLteUplink:opt', 'resyncLoops must be true or false.');
 end
 
 %% =====================================================================
 function f = resolveReference(refName)
-refName = char(refName);
+refName = strtrim(char(refName));   % a stray space from copy-paste would break the lookup
 [d, b, e] = fileparts(refName);
 if ~any(strcmpi(e, {'.fc32', '.json', '.mat', ''}))
     b = [b e];                    % a dot inside the name, not an extension
 end
 if isempty(d)
     here = fileparts(mfilename('fullpath'));
-    cands = {fullfile(here, 'UL generated'), fullfile(pwd, 'UL generated'), pwd};
+    cands = {fullfile(here, 'UL_generated'), fullfile(pwd, 'UL_generated'), pwd};
     d = '';
     for i = 1:numel(cands)
         if isfile(fullfile(cands{i}, [b '.json']))
@@ -609,16 +663,16 @@ if isempty(d)
         end
     end
     assert(~isempty(d), 'analyzeLteUplink:ref', ...
-        'Reference "%s.json" not found in:\n  %s', b, strjoin(cands, '\n  '));
+        'Reference ''%s.json'' not found in:\n  %s', b, strjoin(cands, '\n  '));
 end
 f.base = b;
 f.dir  = d;
 f.json = fullfile(d, [b '.json']);
 f.mat  = fullfile(d, [b '.mat']);
 f.fc32 = fullfile(d, [b '.fc32']);
-assert(isfile(f.json), 'analyzeLteUplink:ref', 'Missing %s', f.json);
+assert(isfile(f.json), 'analyzeLteUplink:ref', 'Missing ''%s''', f.json);
 assert(isfile(f.mat), 'analyzeLteUplink:ref', ...
-    'Missing %s. Regenerate with genLteUplink and saveMat true.', f.mat);
+    'Missing ''%s''. Regenerate with genLteUplink and saveMat true.', f.mat);
 end
 
 function checkReferenceFiles(meta, ref, f)
@@ -672,6 +726,103 @@ c(1:L-1) = 0;                          % filter not yet full
 [pk, i] = max(c);
 metricdB = 10*log10(pk / mean(c(L:end)));
 offset = skipSample + (i - L);         % 0-based rx index of the first preamble sample
+end
+
+function [L, refWave] = findLoopStarts(x, sync, opt, hasPreamble, pre, matFile, refWave, ...
+    skipSample, refLen, sfLen, fs, nRx)
+% Loop table. L.loop: consecutive loop indices (0 = the loop the sync found),
+% L.start: rx sample (0-based) of reference sample 0 of that loop, L.how: 'sync',
+% 'preamble', 'waveform' or 'extrapolated' (seamless from the loop before),
+% L.gapSamples: start minus where a seamless loop would start (NaN if not measured),
+% L.resynced: false = the single sync point is used for every loop (no preamble in
+% the reference, manual syncOffset, resyncLoops false, or no preamble found).
+L = struct('loop', 0, 'start', sync.offset, 'how', {{'sync'}}, 'gapSamples', NaN, ...
+    'metricdB', sync.metricdB, 'resynced', false);
+if ~opt.resyncLoops || ~hasPreamble || strcmp(sync.method, 'manual')
+    return;
+end
+thr = opt.syncThresholddB;
+[P, Pm] = findPreambles(x, double(pre), skipSample, refLen, thr);
+if isempty(P)
+    return;
+end
+anchors = P;
+how = repmat({'preamble'}, numel(P), 1);
+met = Pm;
+% Head: the samples before the first preamble belong to the loop before it,
+% whose start is unknown if the TX paused before that preamble.
+if P(1) - skipSample >= sfLen
+    if strcmp(sync.method, 'waveform')
+        h = sync.offset;
+        hm = sync.metricdB;
+    else
+        chunkLen = min(round(opt.syncChunkMs * 1e-3 * fs), P(1) - skipSample);
+        refWave = loadRefWaveform(matFile, refWave);
+        [h, hm] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, 1);
+        nSub = max(1, round(chunkLen / round(opt.syncSubblockUs * 1e-6 * fs)));
+        if hm < thr && nSub > 1
+            [h, hm] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, nSub);
+        end
+    end
+    % A capture that starts inside a pause has no signal there: no head.
+    if hm >= thr && round((h - P(1)) / refLen) <= -1
+        anchors = [h; anchors];
+        how = [{'waveform'}; how];
+        met = [hm; met];
+    end
+end
+% Consecutive loop indices; a missing preamble in between is filled in below.
+idx = zeros(numel(anchors), 1);
+for j = 2:numel(anchors)
+    idx(j) = idx(j-1) + max(1, round((anchors(j) - anchors(j-1)) / refLen));
+end
+[~, j0] = min(abs(anchors - sync.offset));
+idx = idx - idx(j0);
+rLast = idx(end) + max(0, ceil((nRx - anchors(end)) / refLen));
+r = (idx(1):rLast).';
+n = numel(r);
+L = struct('loop', r, 'start', zeros(n, 1), 'how', {repmat({'extrapolated'}, n, 1)}, ...
+    'gapSamples', NaN(n, 1), 'metricdB', NaN(n, 1), 'resynced', true);
+for i = 1:n
+    j = find(idx == r(i), 1);
+    if isempty(j)
+        L.start(i) = L.start(i-1) + refLen;
+    else
+        L.start(i) = anchors(j);
+        L.how{i} = how{j};
+        L.metricdB(i) = met(j);
+        if i > 1
+            L.gapSamples(i) = anchors(j) - (L.start(i-1) + refLen);
+        end
+    end
+end
+end
+
+function [pos, metdB] = findPreambles(x, pre, skipSample, refLen, thrdB)
+% All preambles in the received signal (0-based rx index of their first sample):
+% matched-filter peaks over thrdB above the mean, at most one per half loop
+% (which also removes the side peaks of the repeated preamble symbols).
+Lp = numel(pre);
+pos = zeros(0, 1);
+metdB = zeros(0, 1);
+seg = double(x(skipSample+1:end));
+if numel(seg) < Lp
+    return;
+end
+c = abs(fftfilt(conj(flipud(pre)), seg)).^2;
+c(1:Lp-1) = 0;                         % filter not yet full
+fl = mean(c(Lp:end));
+half = floor(refLen / 2);
+while true
+    [pk, i] = max(c);
+    m = 10*log10(pk / fl);
+    if ~(m >= thrdB), break; end
+    pos(end+1, 1) = skipSample + (i - Lp);   %#ok<AGROW>
+    metdB(end+1, 1) = m;                     %#ok<AGROW>
+    c(max(1, i - half):min(numel(c), i + half)) = 0;
+end
+[pos, o] = sort(pos);
+metdB = metdB(o);
 end
 
 function [offset, metricdB] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, nSub)
@@ -1054,6 +1205,10 @@ if isfinite(s.sampleClockOffsetPpm)
     fprintf(', clock %+.2f ppm', s.sampleClockOffsetPpm);
 end
 fprintf('\n');
+if s.nTxGaps > 0
+    fprintf('  TX gaps between loops: %s ms (re-synced on the next preamble)\n', ...
+        strjoin(compose('%.2f', s.txGapMs), ', '));
+end
 fprintf('  %d subframes (%.2f s) | rx peak %.1f dBFS, RMS %.1f dBFS\n', s.nSubframes, ...
     s.analyzedSec, r.rx.peakdBFS, r.rx.rmsdBFS);
 fprintf('  EVM   %.2f%% (%.1f dB), median %.2f%%, worst subframe %.2f%%  ->  SINR %.1f dB\n', ...

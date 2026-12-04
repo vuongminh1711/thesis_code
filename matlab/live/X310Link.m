@@ -153,7 +153,7 @@ classdef X310Link < handle
             c.rxGain          = 15;         % dB
             c.samplesPerFrame = [];         % [] = 1 ms at the reference rate (15360 at 15.36 MS/s)
             c.flushFrames     = 1;          % frames discarded at the start of each burst
-            c.txSettleSec     = 0.5;
+            c.txSettleSec     = 2;
         end
     end
 end

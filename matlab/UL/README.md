@@ -18,12 +18,12 @@ cd matlab/UL                          % from the repo root (thesis_code)
 genLteUplink()                        % defaults: 10 MHz cell, 48 PRB QPSK, 10 frames
 ```
 
-This writes three files to `./UL generated/` under the **current MATLAB folder**, so run it from `matlab/UL` to keep them in `matlab/UL/UL generated/`. To run it from elsewhere, use `addpath('<repo>/matlab/UL')` and set `'outFile'`. The `UL generated/` folders are git-ignored: the files are large and the default seed (`rngSeed = 1`) regenerates them exactly.
+This writes three files to `./UL_generated/` under the **current MATLAB folder**, so run it from `matlab/UL` to keep them in `matlab/UL/UL_generated/`. To run it from elsewhere, use `addpath('<repo>/matlab/UL')` and set `'outFile'`. The `UL_generated/` folders are git-ignored: the files are large and the default seed (`rngSeed = 1`) regenerates them exactly.
 
 It prints a summary:
 
 ```
-LTE uplink written: .../UL generated/lte_ul_50RB_prb1-48_mcs10_10fr.fc32
+LTE uplink written: .../UL_generated/lte_ul_50RB_prb1-48_mcs10_10fr.fc32
   15.36 MS/s, 1553664 samples (101.2 ms), fc 763.000 MHz (metadata)
   50 RB cell 241 | PUSCH PRB 1-48, MCS 10 (QPSK), TBS 8504 bits, code rate ~0.62
   100/100 subframes with PUSCH, 0 with SRS
@@ -81,7 +81,7 @@ Parameter names are not case-sensitive. An unknown name or an invalid value stop
 | | `targetdBFS` | `-1` | Target peak (or RMS of the active LTE part) relative to full scale 1.0 |
 | Output | `centerFreqHz` | `763e6` | **Metadata only** (JSON and plot axis); see below |
 | | `rngSeed` | `1` | Payload seed for repeatable files; `[]` uses MATLAB's global random stream |
-| | `outFile` | `''` | Output path; `''` builds a name from the settings under `./UL generated/` |
+| | `outFile` | `''` | Output path; `''` builds a name from the settings under `./UL_generated/` |
 | | `saveJson`, `saveMat` | `true` | Write the sidecar files |
 | Checks | `verify` | `true` | Demodulate and decode the written file and report CRC, bit errors and EVM |
 | | `plot` | `true` | Plot the resource grid, spectrum and envelope |
@@ -174,10 +174,10 @@ cd matlab/UL
 r = analyzeLteUplink('lte_ul_50RB_prb13-36_mcs10_500fr', 'path/to/after_sic.fc32');
 ```
 
-- The first argument is the reference base name. It is looked up in `UL generated/`. A full path, with or without extension, also works.
+- The first argument is the reference base name. It is looked up in `UL_generated/`. A full path, with or without extension, also works.
 - The second argument is the received signal: a `.fc32` path, or a complex vector already in MATLAB.
 
-It prints a summary, plots the results, and saves `<rx>_analysis.mat` and `<rx>_analysis.json` next to the received file:
+It prints a summary and plots the results. Nothing is saved unless you pass `'saveResults', true`, which writes `<rx>_analysis.mat` and `<rx>_analysis.json` next to the received file:
 
 ```
   sync preamble, peak 31.4 dB over floor, offset 1000, CFO 301.0 Hz, clock +0.01 ppm
@@ -210,7 +210,7 @@ The figure has four panels: the constellation, EVM and raw BER per subframe, EVM
 4. Per subframe: SC-FDMA demodulation, DMRS channel estimate, MMSE equalization, deprecoding, PUSCH and UL-SCH decoding.
 5. Timing tracking follows sample-clock drift between separate USRPs and reports it in ppm.
 
-The received signal can be longer or shorter than the reference and can start anywhere in it. A looped USRP playback is followed across loops.
+The received signal can be longer or shorter than the reference and can start anywhere in it. A looped USRP playback is followed across loops: every preamble in the capture re-syncs its own loop (`resyncLoops`). If the transmitter pauses between loops (e.g. `transmitRepeat` refilling late), only the pause is lost. Without this, every subframe on the other side of the pause would be misplaced and fail (raw BER near 0.5, EVM of thousands of %). The pauses are printed and returned in `summary.txGapMs`, with the start of each loop in `sync.loops`. Samples lost in the middle of a loop are not re-synced.
 
 ### Options
 
@@ -224,8 +224,10 @@ Pass options as name/value pairs. `analyzeLteUplink('defaults')` lists all of th
 | `syncMethod` | `'auto'` | `'auto'`, `'preamble'` or `'waveform'` |
 | `syncOffset`, `cfoHz` | `[]` | Skip the search and use this timing/CFO (see below) |
 | `syncThresholddB` | `16` | Correlation peak over its mean needed to trust the sync |
+| `resyncLoops` | `true` | Re-sync on the preamble at every loop, so a TX pause between loops is reported as a gap instead of failing the subframes. Off with a manual `syncOffset` or a reference without preamble. |
 | `equalizer` | `'MMSE'` | `'MMSE'` or `'ZF'` |
-| `plot`, `saveResults` | `true` | Figure, and the `_analysis.mat/.json` files |
+| `plot` | `true` | Results figure (never saved to disk) |
+| `saveResults` | `false` | `true` writes `_analysis.mat/.json` next to the received file |
 
 ### When the interference buries the uplink
 

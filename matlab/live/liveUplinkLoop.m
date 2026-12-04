@@ -12,6 +12,8 @@ function hist = liveUplinkLoop(link, refBase, opts, anaOpts)
 %              .pauseSec     extra wait between snapshots
 %              .recordDir    '' = keep nothing; otherwise each snapshot is saved
 %                            there as .fc32 + .json for later offline analysis
+%              .recordOverwrite true (default) = delete the snap_* files of earlier
+%                            runs in recordDir at the start, so it holds only this run
 %              .quiet        true = one line per snapshot instead of the full report
 %     anaOpts  struct of analyzeLteUplink options (plot/saveResults are forced off)
 %
@@ -27,13 +29,24 @@ anaOpts.saveResults = false;
 anaArgs = [fieldnames(anaOpts).'; struct2cell(anaOpts).'];
 anaArgs = anaArgs(:).';
 
-if ~isempty(opts.recordDir) && ~isfolder(opts.recordDir)
-    mkdir(opts.recordDir);
+if ~isempty(opts.recordDir)
+    if ~isfolder(opts.recordDir)
+        mkdir(opts.recordDir);
+    elseif ~isfield(opts, 'recordOverwrite') || opts.recordOverwrite
+        old = dir(fullfile(opts.recordDir, 'snap_*'));   % only our own files
+        old = old(~[old.isdir]);
+        for i = 1:numel(old)
+            delete(fullfile(old(i).folder, old(i).name));
+        end
+        if ~isempty(old)
+            fprintf('Deleted %d snapshot files of an earlier run in %s\n', numel(old), opts.recordDir);
+        end
+    end
 end
 
 hist = struct('k', {}, 'time', {}, 'status', {}, 'evmPct', {}, 'sinrdB', {}, ...
     'rawBER', {}, 'BLER', {}, 'nSubframes', {}, 'nCrcFail', {}, 'leakagedBc', {}, ...
-    'cfoHz', {}, 'syncMethod', {}, 'syncdB', {}, 'rxRmsdBFS', {}, 'rxPeakdBFS', {}, 'file', {});
+    'cfoHz', {}, 'syncMethod', {}, 'syncdB', {}, 'txGapMs', {}, 'rxRmsdBFS', {}, 'rxPeakdBFS', {}, 'file', {});
 D = createDashboard(fs);
 tot = struct('sf', 0, 'crc', 0);
 
@@ -43,7 +56,7 @@ while isvalid(D.fig) && k < opts.maxSnapshots
     r = [];
     h = struct('k', k, 'time', datetime('now'), 'status', "", 'evmPct', NaN, 'sinrdB', NaN, ...
         'rawBER', NaN, 'BLER', NaN, 'nSubframes', 0, 'nCrcFail', 0, 'leakagedBc', NaN, ...
-        'cfoHz', NaN, 'syncMethod', "", 'syncdB', NaN, 'rxRmsdBFS', NaN, 'rxPeakdBFS', NaN, 'file', "");
+        'cfoHz', NaN, 'syncMethod', "", 'syncdB', NaN, 'txGapMs', [], 'rxRmsdBFS', NaN, 'rxPeakdBFS', NaN, 'file', "");
 
     [x, ok, info] = link.capture(nSamp);
     h.time = info.time;
@@ -75,6 +88,7 @@ while isvalid(D.fig) && k < opts.maxSnapshots
             h.cfoHz      = s.cfoHz;
             h.syncMethod = string(r.sync.method);
             if isfield(r.sync, 'metricdB'), h.syncdB = r.sync.metricdB; end
+            h.txGapMs    = s.txGapMs;             % pauses of the TX between loops (re-synced)
             tot.sf  = tot.sf + s.nSubframes;
             tot.crc = tot.crc + s.nCrcFail;
         catch e
@@ -91,6 +105,10 @@ while isvalid(D.fig) && k < opts.maxSnapshots
     if h.status == "ok"
         fprintf('EVM %.2f%% SINR %.1f dB rawBER %.2e BLER %d/%d leak %.1f dBc CFO %.0f Hz (%s)\n', ...
             h.evmPct, h.sinrdB, h.rawBER, h.nCrcFail, h.nSubframes, h.leakagedBc, h.cfoHz, h.syncMethod);
+        if ~isempty(h.txGapMs)
+            fprintf('      TX gap of %s ms between loops (re-synced, not counted in EVM/BLER)\n', ...
+                strjoin(compose('%.2f', h.txGapMs), ', '));
+        end
     else
         fprintf('%s\n', h.status);
     end
