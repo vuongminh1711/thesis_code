@@ -62,7 +62,7 @@ Parameter names are not case-sensitive. An unknown name or an invalid value stop
 | PUSCH | `prbStart` | `1` | First PRB (0-based) |
 | | `nPRB` | `48` | Number of PRBs. Must be 2^a·3^b·5^c (1–6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50, …) |
 | | `mcs` | `10` | I_MCS 0–28 (TS 36.213 Table 8.6.1-1): 0–10 QPSK, 11–20 16QAM, 21–28 64QAM |
-| | `rv` | `0` | Redundancy version 0–3 |
+| | `rv` | `0` | Redundancy version. Must be 0: every subframe is a new transport block, and RV 1–3 are only for retransmissions. |
 | DMRS | `groupHopping` | `'Off'` | `'Off'`, `'Group'` or `'Sequence'` |
 | | `seqGroup` | `0` | Sequence-group shift Δss, 0–29 |
 | | `cyclicShift` | `0` | n_DMRS^(1), 0–7 (cell-specific) |
@@ -94,7 +94,9 @@ Parameter names are not case-sensitive. An unknown name or an invalid value stop
 
   | NULRB | 6 | 15 | 25 | 50 | 75 | 100 |
   |---|---|---|---|---|---|---|
-  | Sample rate (MS/s) | 1.92 | 3.84 | 7.68 | 15.36 | 23.04 | 30.72 |
+  | Sample rate (MS/s) | 1.92 | 3.84 | 7.68 | 15.36 | 30.72 | 30.72 |
+
+  At 75 RB (15 MHz), 23.04 MS/s (FFT size 1536) is also common, but the LTE Toolbox uses FFT size 2048, so this script writes 30.72 MS/s.
 
   The USRP and GNU Radio must use the same rate. The JSON records it.
 - **Clipping.** With `'rms'` normalization a high `targetdBFS` can push peaks above full scale. The script stops with an error instead of writing a clipped file. SC-FDMA PAPR is typically 8–10 dB.
@@ -247,5 +249,5 @@ About 50 ms per subframe, so roughly 4 minutes for a 5 s capture. Use `maxSubfra
 - FDD only (no TDD special subframes).
 - Single antenna, single layer.
 - PUSCH data only. No PUCCH, PRACH or UCI (CQI/ACK) multiplexing.
-- Every subframe carries a new transport block with RV `rv`. There are no HARQ retransmissions.
+- Every subframe carries a new transport block with RV 0. There are no HARQ retransmissions.
 - Open loop: there is no timing advance or power control, and no link to a real eNB.
