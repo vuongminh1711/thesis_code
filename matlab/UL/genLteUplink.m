@@ -1,5 +1,5 @@
 function [waveform, info] = genLteUplink(varargin)
-%GENLTEUPLINK Representative LTE FDD uplink (SC-FDMA PUSCH + DMRS, optional SRS)
+%GENLTEUPLINK Representative LTE FDD uplink (PRACH, SC-FDMA PUSCH + DMRS, optional SRS)
 %   written to an interleaved complex-float32 (.fc32) IQ file for USRP playback.
 %
 %   Usage
@@ -10,12 +10,12 @@ function [waveform, info] = genLteUplink(varargin)
 %     cfg = genLteUplink('defaults')          % get the default parameter struct
 %     [waveform, info] = genLteUplink(...)    % waveform = exactly what is in the file
 %
-%   File layout (all at the LTE sample rate, 15.36 MS/s for 50 RB)
-%     [ preamble | zero guard | nFrames x 10 ms of LTE uplink ]
-%   The preamble is a non-LTE Zadoff-Chu marker confined to the LTE channel
-%   bandwidth, for locating the uplink in the eNB-Rx capture by
-%   cross-correlation. Its repeated symbols also allow a CFO estimate.
-%   Set 'preambleEnable' false for a pure LTE waveform.
+%   File layout: nFrames x 10 ms of LTE uplink and nothing else (15.36 MS/s for
+%   50 RB), so frame timing continues when the file is looped. One subframe, the
+%   first PRACH occasion, carries the random access preamble (PRACH format 0,
+%   TS 36.211 5.7) in place of PUSCH: that is how an eNB finds a UE's uplink, and
+%   how analyzeLteUplink finds this one in a capture. 'prachEnable' false = PUSCH
+%   in that subframe too.
 %
 %   Outputs written next to the .fc32 (same base name):
 %     .json  sample rate, centre frequency, format, LTE parameters, where the
@@ -88,6 +88,13 @@ else
     rs = RandStream('mt19937ar', 'Seed', cfg.rngSeed);
 end
 
+%% ---------------- PRACH: one random access preamble per file ----------------
+% A UE sends neither PUSCH nor SRS in the subframe of its PRACH.
+prachSf = -1;                       % subframe of the PRACH, -1 = none
+if cfg.prachEnable
+    [prach, prachInfo, prachSf, prachWave] = makePrach(ue, cfg);
+end
+
 %% ---------------- Build the resource grid, subframe by subframe ----------------
 emptySf  = lteULResourceGrid(ue);
 [nSC, nSymSf] = size(emptySf);
@@ -103,13 +110,13 @@ codedBits   = zeros(nSfTotal, 1);   % G = PUSCH capacity in bits
 for n = 0:nSfTotal-1
     ue.NFrame    = floor(n / 10);
     ue.NSubframe = mod(n, 10);
-    puschOn      = ismember(ue.NSubframe, cfg.activeSubframes);
+    puschOn      = ismember(ue.NSubframe, cfg.activeSubframes) && n ~= prachSf;
 
     % SRS first: it decides whether the PUSCH gives up the last symbol.
     % Periodic SRS is sent whether or not PUSCH is scheduled in this subframe.
     srsInd  = zeros(0, 1);
     cellSrs = false;
-    if cfg.srsEnable
+    if cfg.srsEnable && n ~= prachSf
         srsInfo = lteSRSInfo(ue, srs);
         cellSrs = logical(srsInfo.IsSRSSubframe);
         srsInd  = lteSRSIndices(ue, srs);
@@ -148,6 +155,8 @@ for n = 0:nSfTotal-1
 
     grid(:, n*nSymSf + (1:nSymSf)) = sfGrid;
 end
+assert(any(sfActive | sfSrs), 'genLteUplink:cfg', ...
+    'Nothing to transmit besides the PRACH: add activeSubframes or frames.');
 
 %% ---------------- SC-FDMA modulation ----------------
 [lteWave, scInfo] = lteSCFDMAModulate(ue, grid);
@@ -155,22 +164,21 @@ fs   = double(scInfo.SamplingRate);
 Nfft = double(scInfo.Nfft);          % returned as an integer class
 sfLen = round(fs * 1e-3);
 
-% RMS over the subframes that actually carry something (DTX subframes are zero).
+% RMS over the subframes with PUSCH or SRS (DTX subframes are zero).
 sfOn = sfActive | sfSrs;
 onMask = repelem(sfOn, sfLen);
 rmsActive = sqrt(mean(abs(lteWave(onMask)).^2));
 
-%% ---------------- Optional correlation preamble ----------------
-preamble = zeros(0, 1);
-guardLen = 0;
-preInfo  = struct('enable', false);
-if cfg.preambleEnable
-    [preamble, preInfo] = makePreamble(nSC, Nfft, cfg.preambleRoot, cfg.preambleRepeats);
-    preamble = preamble * (rmsActive / sqrt(mean(abs(preamble).^2)));   % same power as the LTE part
-    guardLen = round(cfg.preambleGuardSec * fs);
+%% ---------------- Add the PRACH ----------------
+% By default at the same total power as the PUSCH, like a UE at maximum power.
+waveform = lteWave;
+if cfg.prachEnable
+    assert(abs(prachInfo.SamplingRate - fs) < 1, 'genLteUplink:prach', ...
+        'PRACH (%.2f MS/s) and SC-FDMA (%.2f MS/s) sample rates differ.', prachInfo.SamplingRate/1e6, fs/1e6);
+    prachWave = prachWave * (rmsActive * 10^(cfg.prachPowerdB / 20) / sqrt(mean(abs(prachWave).^2)));
+    prachIdx  = prachSf * sfLen + (1:numel(prachWave));
+    waveform(prachIdx) = waveform(prachIdx) + prachWave;
 end
-waveform = [preamble; zeros(guardLen, 1); lteWave];
-lteStart = numel(preamble) + guardLen + 1;            % 1-based index of the first LTE sample
 
 %% ---------------- Scaling to DAC full scale ----------------
 switch lower(cfg.normalization)
@@ -218,8 +226,6 @@ meta.sampleRateHz  = fs;
 meta.centerFreqHz  = cfg.centerFreqHz;
 meta.nSamples      = numel(waveform);
 meta.durationSec   = numel(waveform) / fs;
-meta.lteStartSample = lteStart - 1;                 % 0-based, as GNU Radio / Python count
-meta.lteNumSamples = numel(lteWave);
 meta.lte = struct( ...
     'duplex', 'FDD', 'NULRB', cfg.NULRB, 'Nfft', Nfft, 'NCellID', cfg.NCellID, ...
     'RNTI', cfg.RNTI, 'cyclicPrefix', cfg.CyclicPrefix, 'nFrames', cfg.nFrames, ...
@@ -230,9 +236,20 @@ meta.lte = struct( ...
     'groupHopping', cfg.groupHopping, 'seqGroup', cfg.seqGroup, ...
     'cyclicShift', cfg.cyclicShift, 'dynCyclicShift', cfg.dynCyclicShift, ...
     'srsEnable', cfg.srsEnable, 'nSrsSubframes', nnz(sfSrs));
-preInfo.startSample   = 0;
-preInfo.guardSamples  = guardLen;
-meta.preamble = preInfo;
+meta.prach = struct('enable', logical(cfg.prachEnable));
+if cfg.prachEnable
+    meta.prach.format          = 0;
+    meta.prach.configIdx       = prach.ConfigIdx;
+    meta.prach.rootSeqIdx      = prach.SeqIdx;           % logical index
+    meta.prach.root            = double(prachInfo.RootSeq);      % physical root u
+    meta.prach.zeroCorrZone    = prach.CyclicShiftIdx;
+    meta.prach.preambleIdx     = prach.PreambleIdx;
+    meta.prach.freqOffset      = prach.FreqOffset;       % first of its 6 PRBs
+    meta.prach.powerdB         = cfg.prachPowerdB;       % relative to the PUSCH
+    meta.prach.subframe        = prachSf;                % in the file, 0-based
+    meta.prach.startSample     = prachSf * sfLen;        % 0-based, as GNU Radio / Python count
+    meta.prach.lengthSamples   = numel(prachWave);
+end
 meta.scaling = struct('mode', cfg.normalization, 'targetdBFS', cfg.targetdBFS, ...
     'gain', g, 'peakdBFS', peakdBFS, 'rmsActivedBFS', rmsdBFS, 'paprdB', peakdBFS - rmsdBFS);
 meta.rngSeed = cfg.rngSeed;
@@ -244,7 +261,7 @@ if cfg.saveMat,  meta.files.mat  = [base '.mat'];  end
 %% ---------------- Verify: demodulate + decode what was written ----------------
 verify = struct('done', false);
 if cfg.verify
-    lteSeg = double(readBack(lteStart : lteStart + numel(lteWave) - 1)) / g;
+    lteSeg = double(readBack) / g;
     rxGrid = lteSCFDMADemodulate(ue, lteSeg);
     used   = grid ~= 0;
     evmdB  = 20*log10(norm(rxGrid(used) - grid(used)) / norm(grid(used)));
@@ -264,8 +281,19 @@ if cfg.verify
         nBitErr  = nBitErr + nnz(int8(dec) ~= trBlocks{n+1});
     end
     verify = struct('done', true, 'evmdB', evmdB, 'nSubframes', numel(active), ...
-        'nCrcFail', nCrcFail, 'nBitErrors', nBitErr, ...
+        'nCrcFail', nCrcFail, 'nBitErrors', nBitErr, 'prachDetected', NaN, ...
         'passed', nCrcFail == 0 && nBitErr == 0);
+    if cfg.prachEnable
+        % the eNB detector must find exactly this preamble (of the cell's 64), on time
+        ue.NFrame    = floor(prachSf / 10);
+        ue.NSubframe = mod(prachSf, 10);
+        [idx, off] = ltePRACHDetect(ue, prach, lteSeg(prachSf*sfLen + (1:sfLen)), (0:63).');
+        verify.prachDetected = isequal(idx, prach.PreambleIdx) && abs(off) <= 1;
+        if ~verify.prachDetected
+            error('genLteUplink:verify', 'PRACH preamble %d not detected in %s (found %s, offset %s).', ...
+                prach.PreambleIdx, outFile, mat2str(idx), mat2str(off));
+        end
+    end
     if ~verify.passed
         error('genLteUplink:verify', '%d/%d subframes failed CRC (%d bit errors) in %s.', ...
             nCrcFail, numel(active), nBitErr, outFile);
@@ -285,7 +313,12 @@ if cfg.saveMat
     ref.sfActive    = sfActive;
     ref.sfShortened = sfShortened;
     ref.sfSrs       = sfSrs;
-    ref.preamble    = single(preamble * g);
+    ref.prach       = struct('enable', logical(cfg.prachEnable));
+    if cfg.prachEnable
+        ref.prach.config      = prach;                    % ltePRACH settings
+        ref.prach.waveform    = single(prachWave * g);    % as transmitted, with its cyclic prefix
+        ref.prach.startSample = prachSf * sfLen;          % 0-based, in the file
+    end
     ref.gain        = g;
     ref.waveform    = waveform;          % identical to the .fc32 content
     save(meta.files.mat, '-struct', 'ref', '-v7');
@@ -308,9 +341,9 @@ fprintf('  %d RB cell %d | PUSCH PRB %d-%d, MCS %d (%s), TBS %d bits, code rate 
     cfg.NULRB, cfg.NCellID, cfg.prbStart, cfg.prbStart + cfg.nPRB - 1, cfg.mcs, ...
     pusch.Modulation, tbs, meta.lte.approxCodeRate);
 fprintf('  %d/%d subframes with PUSCH, %d with SRS\n', nnz(sfActive), nSfTotal, nnz(sfSrs));
-if cfg.preambleEnable
-    fprintf('  preamble %d samples + %d guard; LTE starts at sample %d (0-based)\n', ...
-        numel(preamble), guardLen, lteStart - 1);
+if cfg.prachEnable
+    fprintf('  PRACH format 0, preamble %d, PRB %d-%d, in subframe %d (sample %d, 0-based)\n', ...
+        prach.PreambleIdx, prach.FreqOffset, prach.FreqOffset + 5, prachSf, prachSf * sfLen);
 end
 fprintf('  peak %.2f dBFS, RMS %.2f dBFS, PAPR %.1f dB\n', peakdBFS, rmsdBFS, peakdBFS - rmsdBFS);
 if verify.done
@@ -320,7 +353,7 @@ if verify.done
 end
 
 if cfg.plot
-    plotWaveform(waveform, grid, nSymSf, lteStart, fs, cfg);
+    plotWaveform(waveform, grid, nSymSf, fs, cfg);
 end
 
 if nargout == 0
@@ -337,7 +370,7 @@ cfg.RNTI            = 4660;      % C-RNTI for PUSCH scrambling (0x1234, same as 
 cfg.CyclicPrefix    = 'Normal';  % 'Normal' | 'Extended'
 
 % ---- Timing ----
-cfg.nFrames         = 10;        % 10 ms radio frames to generate (the file loops on playback)
+cfg.nFrames         = 8;        % 10 ms radio frames to generate (the file loops on playback)
 cfg.activeSubframes = 0:9;       % subframes (0..9) of each frame carrying PUSCH; the rest are DTX
 
 % ---- PUSCH allocation ----
@@ -366,11 +399,14 @@ cfg.srsCyclicShift    = 0;       % n_SRS^CS 0..7
 % ---- SC-FDMA ----
 cfg.windowing       = [];        % time-domain windowing length in samples; [] = LTE Toolbox default
 
-% ---- Correlation preamble (non-LTE alignment marker) ----
-cfg.preambleEnable  = true;
-cfg.preambleRoot    = 25;        % Zadoff-Chu root, 1 .. Nzc-1
-cfg.preambleRepeats = 2;         % identical symbols back to back (allows a CFO estimate)
-cfg.preambleGuardSec = 1e-3;     % zeros between preamble and the first LTE subframe
+% ---- PRACH (random access preamble, format 0): marks the uplink for the receiver's sync ----
+cfg.prachEnable       = true;    % sent once per file, at the first PRACH occasion, in place of PUSCH
+cfg.prachConfigIdx    = 3;       % prach-ConfigIndex 0..15, TS 36.211 Table 5.7.1-2 (3: subframe 1)
+cfg.prachRootSeqIdx   = 22;      % rootSequenceIndex 0..837 (22 = root u 1: a CFO moves its peak by only a few samples)
+cfg.prachZeroCorrZone = 1;       % zeroCorrelationZoneConfig 0..15 (1: N_CS 13)
+cfg.prachPreambleIdx  = 0;       % which of the cell's 64 preambles, 0..63
+cfg.prachFreqOffset   = [];      % prach-FrequencyOffset: first of its 6 PRBs; [] = centre of the carrier
+cfg.prachPowerdB      = 0;       % total power relative to the PUSCH
 
 % ---- Output scaling ----
 cfg.normalization   = 'peak';    % 'peak' | 'rms'
@@ -455,10 +491,16 @@ assert(any(strcmpi(cfg.normalization, {'peak', 'rms'})), 'genLteUplink:cfg', ...
     'normalization must be ''peak'' or ''rms''.');
 assert(isnumeric(cfg.targetdBFS) && isscalar(cfg.targetdBFS) && cfg.targetdBFS <= 0, 'genLteUplink:cfg', ...
     'targetdBFS must be <= 0 dBFS.');
-assert(isInt(cfg.preambleRepeats) && cfg.preambleRepeats >= 1, 'genLteUplink:cfg', ...
-    'preambleRepeats must be a positive integer.');
-assert(isnumeric(cfg.preambleGuardSec) && cfg.preambleGuardSec >= 0, 'genLteUplink:cfg', ...
-    'preambleGuardSec must be >= 0.');
+inRange = @(x, lo, hi) isInt(x) && x >= lo && x <= hi;
+assert(inRange(cfg.prachConfigIdx, 0, 15), 'genLteUplink:cfg', ...
+    'prachConfigIdx must be an integer 0..15 (preamble format 0).');
+assert(inRange(cfg.prachRootSeqIdx, 0, 837), 'genLteUplink:cfg', 'prachRootSeqIdx must be an integer 0..837.');
+assert(inRange(cfg.prachZeroCorrZone, 0, 15), 'genLteUplink:cfg', 'prachZeroCorrZone must be an integer 0..15.');
+assert(inRange(cfg.prachPreambleIdx, 0, 63), 'genLteUplink:cfg', 'prachPreambleIdx must be an integer 0..63.');
+assert(isempty(cfg.prachFreqOffset) || inRange(cfg.prachFreqOffset, 0, cfg.NULRB - 6), 'genLteUplink:cfg', ...
+    'prachFreqOffset must be [] or an integer 0..%d (NULRB - 6).', cfg.NULRB - 6);
+assert(isnumeric(cfg.prachPowerdB) && isscalar(cfg.prachPowerdB) && isfinite(cfg.prachPowerdB), ...
+    'genLteUplink:cfg', 'prachPowerdB must be a number.');
 end
 
 function v = nearbyValidPrb(n, maxPrb)
@@ -535,22 +577,22 @@ v = infoV.SeqIdx(2) * (mSc >= 72);
 end
 
 %% =====================================================================
-function [p, pinfo] = makePreamble(nSC, Nfft, root, nRep)
-% Zadoff-Chu sequence mapped onto the LTE occupied subcarriers (DC left empty),
-% one cyclic prefix followed by nRep identical symbols.
-Nzc = max(primes(nSC));
-assert(root >= 1 && root <= Nzc - 1, 'genLteUplink:cfg', 'preambleRoot must be 1..%d.', Nzc - 1);
-m  = (0:Nzc-1).';
-zc = exp(-1j * pi * root * m .* (m + 1) / Nzc);   % odd-length ZC (TS 36.211 5.5.1.1), no toolbox needed
-k  = [-ceil(Nzc/2):-1, 1:floor(Nzc/2)];
-X  = zeros(Nfft, 1);
-X(mod(k, Nfft) + 1) = zc(:);
-sym   = ifft(X);
-cpLen = Nfft / 4;
-p = [sym(end-cpLen+1:end); repmat(sym, nRep, 1)];
-pinfo = struct('enable', true, 'type', 'Zadoff-Chu, frequency domain', 'root', root, ...
-    'Nzc', Nzc, 'Nfft', Nfft, 'cpSamples', cpLen, 'repeats', nRep, ...
-    'symbolSamples', Nfft, 'lengthSamples', numel(p));
+function [prach, pinfo, n, w] = makePrach(ue, cfg)
+% PRACH waveform (cyclic prefix and sequence, without the silence after it) and the
+% subframe n of its first occasion in the file.
+off = cfg.prachFreqOffset;
+if isempty(off), off = floor((cfg.NULRB - 6) / 2); end
+prach = struct('Format', 0, 'SeqIdx', cfg.prachRootSeqIdx, 'PreambleIdx', cfg.prachPreambleIdx, ...
+    'CyclicShiftIdx', cfg.prachZeroCorrZone, 'HighSpeed', 0, 'FreqIdx', 0, ...
+    'FreqOffset', off, 'ConfigIdx', cfg.prachConfigIdx);
+ue.NFrame = 0;                                      % every format 0 configuration has one in frame 0
+for n = 0:9
+    ue.NSubframe = n;
+    [w, pinfo] = ltePRACH(ue, prach);               % zeros in a subframe without an occasion
+    if any(w), break; end
+end
+assert(any(w), 'genLteUplink:prach', 'No PRACH occasion for prachConfigIdx %d.', cfg.prachConfigIdx);
+w = w(1:find(w, 1, 'last'));
 end
 
 %% =====================================================================
@@ -572,7 +614,7 @@ x = complex(r(1, :), r(2, :)).';
 end
 
 %% =====================================================================
-function plotWaveform(w, resGrid, nSymSf, lteStart, fs, cfg)
+function plotWaveform(w, resGrid, nSymSf, fs, cfg)
 figure('Name', 'LTE uplink');
 tl = tiledlayout(3, 1, 'TileSpacing', 'compact');
 title(tl, sprintf('LTE UL: %d RB, PRB %d-%d, MCS %d', cfg.NULRB, cfg.prbStart, ...
@@ -589,22 +631,22 @@ colorbar;
 
 nexttile;
 nfft = 4096;
-[pxx, f] = pwelch(double(w(lteStart:end)), hann(nfft), nfft/2, nfft, fs, 'centered');
+[pxx, f] = pwelch(double(w), hann(nfft), nfft/2, nfft, fs, 'centered');
 plot((f + cfg.centerFreqHz) / 1e6, 10*log10(pxx));
 grid on;
 xlabel('Frequency (MHz)');
 ylabel('PSD (dB/Hz)');
-title('Spectrum of the LTE part');
+title('Spectrum');
 xlim(([-fs/2 fs/2] + cfg.centerFreqHz) / 1e6);
 
 nexttile;
-nT = min(numel(w), lteStart - 1 + round(10e-3 * fs));
+nT = round(10e-3 * fs);
 t  = (0:nT-1) / fs * 1e3;
 plot(t, abs(w(1:nT)));
 grid on;
 xlabel('Time (ms)');
 ylabel('|x|');
-title('Envelope: preamble, guard, first frame');
+title('Envelope, first frame');
 yline(1, 'r--', 'full scale');
 ylim([0 1.05]);
 end

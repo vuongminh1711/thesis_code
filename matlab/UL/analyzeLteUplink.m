@@ -22,14 +22,14 @@ function results = analyzeLteUplink(refName, rx, varargin)
 %
 %   Receiver chain
 %     1. optional resampling to the LTE rate ('rxSampleRate')
-%     2. timing: correlation with the preamble; if that peak is weak (the
-%        interference can be far stronger than the uplink), correlation with
-%        a slice of the known LTE waveform, which has much more gain.
+%     2. timing, from signals a base station knows too: correlation with the
+%        PRACH preamble; if that peak is weak, with the PUSCH DMRS. The DMRS
+%        repeat every 10 ms, so the frame within the loop is then found by
+%        comparing the payload (a base station has its own frame counter).
 %        'syncOffset' skips the search.
-%     3. CFO: coarse from the preamble's repeated symbols (+-7.5 kHz) or, with
-%        waveform/manual sync, from the received slice times the conjugate
-%        reference (+-'cfoMaxHz'); fine from the DMRS of the first subframes
-%        (+-1 kHz, the DMRS are one slot apart), then tracked per subframe
+%     3. CFO: coarse from the PRACH (+-'cfoMaxHz'); fine from the DMRS of the
+%        first subframes (+-1 kHz, the DMRS are one slot apart), then tracked
+%        per subframe. Without a PRACH in the capture only +-1 kHz is covered.
 %     4. per subframe: SC-FDMA demodulation, IQ origin (DC) offset removal per
 %        slot, DMRS channel estimate, MMSE or ZF equalization, transform
 %        deprecoding, PUSCH and UL-SCH decoding, timing tracking (handles
@@ -90,7 +90,11 @@ refFiles = resolveReference(refName);
 meta = jsondecode(fileread(refFiles.json));
 % ref.srs is not used here; note that its SeqGroup/SeqIdx hold only the last SRS
 % subframe's u/v (genLteUplink sets them per subframe).
-refVars = {'ue', 'pusch', 'grid', 'trBlocks', 'sfActive', 'sfShortened', 'preamble', 'gain'};
+if ~isfield(meta, 'prach')
+    error('analyzeLteUplink:oldRef', ['%s was made by an older genLteUplink (custom preamble, no PRACH). ' ...
+        'Generate it again; captures of the old signal cannot be analyzed any more.'], refFiles.json);
+end
+refVars = {'ue', 'pusch', 'grid', 'trBlocks', 'sfActive', 'sfShortened', 'prach', 'gain'};
 if any(strcmp(who('-file', refFiles.mat), 'meta')), refVars{end+1} = 'meta'; end
 ref  = load(refFiles.mat, refVars{:});
 if opt.checkReference
@@ -101,7 +105,6 @@ refWave = [];                                 % the 4 bytes/sample reference, lo
 fs       = double(meta.sampleRateHz);
 sfLen    = round(fs * 1e-3);
 refLen   = double(meta.nSamples);            % one loop of the file
-lteStart = double(meta.lteStartSample);       % 0-based
 nSfRef   = 10 * double(meta.lte.nFrames);
 ue       = ref.ue;
 pusch    = ref.pusch;
@@ -109,7 +112,11 @@ nPRB     = numel(pusch.PRBSet);
 tbs      = double(meta.lte.tbsBits);
 nSymSf   = size(ref.grid, 2) / nSfRef;
 gainTx   = double(ref.gain);
-hasPreamble = isfield(meta, 'preamble') && isfield(meta.preamble, 'enable') && meta.preamble.enable;
+prach = [];                                   % the PRACH in the reference, [] = none
+if meta.prach.enable
+    prach = struct('wave', double(ref.prach.waveform(:)), 'start', double(ref.prach.startSample));
+end
+dmrsSf = dmrsWaveform(ue, pusch, ref.sfActive, sfLen);   % DMRS alone, one column per subframe of a frame
 
 %% ---------------- Received signal ----------------
 if ischar(rx) || isstring(rx)
@@ -162,17 +169,25 @@ if ~isempty(opt.syncOffset)
 else
     method = lower(opt.syncMethod);
     if strcmp(method, 'auto')
-        if hasPreamble, method = 'preamble'; else, method = 'waveform'; end
+        if isempty(prach), method = 'dmrs'; else, method = 'prach'; end
     end
-    if strcmp(method, 'preamble')
-        assert(hasPreamble, 'analyzeLteUplink:sync', 'The reference has no preamble; use syncMethod ''waveform''.');
-        [sync.offset, sync.metricdB] = syncPreamble(x, double(ref.preamble), skipSample, refLen);
-        sync.method   = 'preamble';
+    if strcmp(method, 'prach')
+        assert(~isempty(prach), 'analyzeLteUplink:sync', 'The reference has no PRACH; use syncMethod ''dmrs''.');
+        [P, Pm] = findPrachs(x, prach.wave, skipSample, refLen, opt.syncThresholddB);
+        [sync.metricdB, i] = max(Pm);             % the strongest one
+        sync.offset   = P(i) - prach.start;
+        sync.method   = 'prach';
         sync.reliable = sync.metricdB >= opt.syncThresholddB;
         if ~sync.reliable && strcmpi(opt.syncMethod, 'auto')
-            fprintf('Preamble peak only %.1f dB above the floor; trying the LTE waveform.\n', sync.metricdB);
-            method = 'waveform';
+            fprintf('PRACH peak only %.1f dB above the floor; trying the DMRS.\n', sync.metricdB);
+            method = 'dmrs';
         end
+    end
+    if strcmp(method, 'dmrs')
+        refWave = loadRefWaveform(refFiles.mat, refWave);
+        [sync.offset, sync.metricdB, sync.reliable] = syncDmrs(x, dmrsSf, refWave, skipSample, ...
+            round(opt.syncDmrsMs * 1e-3 * fs), opt.syncDmrsThresholddB);
+        sync.method = 'dmrs';
     end
     if strcmp(method, 'waveform')
         chunkLen = round(opt.syncChunkMs * 1e-3 * fs);
@@ -199,25 +214,33 @@ else
     end
     if ~sync.reliable
         error('analyzeLteUplink:sync', ...
-            ['Sync failed: best correlation peak (%s) is %.1f dB above the floor, below the ' ...
-             '%.1f dB threshold. The uplink may be buried under interference. If another file ' ...
+            ['Sync failed: best correlation peak (%s) is %.1f dB above the floor, too weak to ' ...
+             'trust. The uplink may be buried under interference. If another file ' ...
              'with the same timing synced (e.g. the after-SIC output), pass its ' ...
              'results.sync.offset and results.sync.cfoHz as ''syncOffset'' and ''cfoHz''.'], ...
-            sync.method, sync.metricdB, opt.syncThresholddB);
+            sync.method, sync.metricdB);
     end
 end
 
 %% ---------------- Coarse CFO ----------------
+if strcmp(sync.method, 'prach')
+    % A CFO also moves the PRACH peak (a ZC sequence is a chirp: 1.25 kHz looks like
+    % a delay of one ZC sample, for root 1). The DMRS give the true timing, and with
+    % it the PRACH gives the true CFO.
+    maxLag = ceil(opt.cfoMaxHz / 1250 * fs / (839 * 1250)) + 16;
+    sync.offset = sync.offset + dmrsLag(x, dmrsSf, ref.sfActive, sync.offset, ...
+        floor(prach.start / sfLen) + 1, maxLag, opt.cfoInitSubframes);
+end
 cfo = 0;
 if ~isempty(opt.cfoHz)
     cfo = opt.cfoHz;
     sync.cfoCoarseHz = cfo;
-elseif opt.cfoCorrection && hasPreamble && strcmp(sync.method, 'preamble')
-    cfo = preambleCfo(x, sync.offset, meta.preamble, fs);
+elseif opt.cfoCorrection && strcmp(sync.method, 'prach')
+    cfo = prachCfo(x, sync.offset + prach.start, prach.wave, fs, opt.cfoMaxHz);
     sync.cfoCoarseHz = cfo;
-elseif opt.cfoCorrection
-    % Waveform or manual sync: no preamble CFO. The DMRS estimate below only
-    % covers +-1 kHz, so first take a reference-aided coarse estimate.
+elseif opt.cfoCorrection && any(strcmp(sync.method, {'waveform', 'manual'}))
+    % Lab-only: coarse estimate aided by the known payload. The DMRS estimate below
+    % covers +-1 kHz, which is all there is after a sync on the DMRS.
     if ~isnan(sync.cfoWaveformHz)
         cfo = sync.cfoWaveformHz;
     else
@@ -229,18 +252,18 @@ elseif opt.cfoCorrection
 end
 
 %% ---------------- Loop starts ----------------
-% Ref subframe m of loop r starts at rx sample  loopStart(r) + lteStart + m*sfLen.
+% Ref subframe m of loop r starts at rx sample  loopStart(r) + m*sfLen.
 % Without a pause in the transmission loopStart(r) = offset + r*refLen. A TX that
 % pauses between loops (e.g. transmitRepeat refilling late) shifts every later loop
 % by the pause; with one sync point all subframes after it would be misplaced
-% (raw BER 0.5, EVM of thousands of %). With resyncLoops every preamble in the
+% (raw BER 0.5, EVM of thousands of %). With resyncLoops every PRACH in the
 % capture anchors its own loop, and the pauses are reported as TX gaps.
-[loops, refWave] = findLoopStarts(x, sync, opt, hasPreamble, ref.preamble, refFiles.mat, ...
+[loops, refWave] = findLoopStarts(x, sync, opt, prach, cfo, dmrsSf, refFiles.mat, ...
     refWave, skipSample, refLen, sfLen, fs, nRx);
 sync.loops = loops;
 
 %% ---------------- Subframes to analyze ----------------
-r0 = loops.loop(1) + floor((skipSample - loops.start(1) - lteStart) / refLen);
+r0 = loops.loop(1) + floor((skipSample - loops.start(1)) / refLen);
 if loops.resynced
     r0 = max(r0, loops.loop(1));       % nothing before the first measured loop start
 end
@@ -262,7 +285,7 @@ if strcmpi(opt.evmMode, 'annexF')
 end
 
 %% ---------------- Fine CFO and timing from the first subframes ----------------
-% The sync point can be far from where the analysis starts (a preamble late in a
+% The sync point can be far from where the analysis starts (a PRACH late in a
 % looped capture), so the window there may be off by the clock drift in between.
 % The DMRS timing estimate (range +-Nfft/2) moves the window onto the signal; it
 % also centres it on the channel's mean delay. Repeated so each pass starts
@@ -506,7 +529,7 @@ printReport(results);
 
 if opt.plot
     refWave = loadRefWaveform(refFiles.mat, refWave);
-    plotResults(results, x, refWave, meta, gainTx, fs);
+    plotResults(results, x, refWave, gainTx, fs);
 end
 
 if opt.saveResults && ~isempty(rxFile)
@@ -528,7 +551,7 @@ if nargout == 0
 end
 
     function p = subframeStart(r, m)
-        p = loopStart(r) + lteStart + m * sfLen;
+        p = loopStart(r) + m * sfLen;
     end
 
     function s0 = loopStart(r)
@@ -562,18 +585,20 @@ opt.skipMs           = 0;        % ignore the first ms of the received signal (e
 opt.maxSubframes     = [];       % stop after this many PUSCH subframes; [] = all available
 
 % ---- Sync ----
-opt.syncMethod       = 'auto';   % 'auto' | 'preamble' | 'waveform'
+opt.syncMethod       = 'auto';   % 'auto' (PRACH, then DMRS) | 'prach' | 'dmrs' | 'waveform' (known payload, lab only)
 opt.syncOffset       = [];       % rx sample (0-based) where reference sample 0 sits; skips the search
-opt.syncThresholddB  = 16;       % correlation peak over its mean needed to trust the sync
+opt.syncThresholddB  = 16;       % PRACH/waveform: correlation peak over its mean needed to trust the sync
+opt.syncDmrsMs       = 20;       % received slice searched for the DMRS
+opt.syncDmrsThresholddB = 20;    % DMRS: peak over the spread (standard deviation) of the correlation, 20*log10
 opt.syncChunkMs      = 1;        % received slice correlated against the waveform (longer = more gain, less CFO tolerance)
 opt.syncSubblockUs   = 125;      % if the coherent waveform correlation fails: sub-blocks combined non-coherently (CFO tolerant, ~+-4 kHz)
-opt.resyncLoops      = true;     % re-sync on the preamble at every loop of the reference: a pause in the TX between loops then costs no subframes and is reported (summary.txGapMs)
+opt.resyncLoops      = true;     % re-sync on the PRACH at every loop of the reference: a pause in the TX between loops then costs no subframes and is reported (summary.txGapMs)
 opt.checkReference   = true;     % error if the .json, .mat and .fc32 of the reference are not from the same run
 
 % ---- CFO and timing tracking ----
 opt.cfoCorrection    = true;     % estimate and remove carrier frequency offset
 opt.cfoHz            = [];       % fixed CFO instead of estimating it (no tracking)
-opt.cfoMaxHz         = 7500;     % search range of the reference-aided coarse CFO (waveform/manual sync)
+opt.cfoMaxHz         = 7500;     % search range of the coarse CFO
 opt.cfoInitSubframes = 20;       % subframes averaged for the initial DMRS CFO estimate
 opt.cfoLoopGain      = 0.05;     % per-subframe CFO tracking gain (0 = no tracking)
 opt.trackTiming      = true;     % follow sample-clock drift
@@ -627,8 +652,9 @@ assert(isempty(opt.rxSampleRate) || (isNum(opt.rxSampleRate) && opt.rxSampleRate
 assert(isNum(opt.skipMs) && opt.skipMs >= 0, 'analyzeLteUplink:opt', 'skipMs must be >= 0.');
 assert(isempty(opt.maxSubframes) || (isNum(opt.maxSubframes) && opt.maxSubframes >= 1), ...
     'analyzeLteUplink:opt', 'maxSubframes must be [] or >= 1.');
-assert(any(strcmpi(opt.syncMethod, {'auto', 'preamble', 'waveform'})), 'analyzeLteUplink:opt', ...
-    'syncMethod must be ''auto'', ''preamble'' or ''waveform''.');
+assert(any(strcmpi(opt.syncMethod, {'auto', 'prach', 'dmrs', 'waveform'})), 'analyzeLteUplink:opt', ...
+    'syncMethod must be ''auto'', ''prach'', ''dmrs'' or ''waveform''.');
+assert(isNum(opt.syncDmrsMs) && opt.syncDmrsMs >= 1, 'analyzeLteUplink:opt', 'syncDmrsMs must be >= 1.');
 assert(isempty(opt.syncOffset) || (isNum(opt.syncOffset) && opt.syncOffset == round(opt.syncOffset)), ...
     'analyzeLteUplink:opt', 'syncOffset must be [] or an integer sample index.');
 assert(isempty(opt.cfoHz) || isNum(opt.cfoHz), 'analyzeLteUplink:opt', 'cfoHz must be [] or a number.');
@@ -714,64 +740,146 @@ end
 end
 
 %% =====================================================================
-function [offset, metricdB] = syncPreamble(x, pre, skipSample, refLen)
-% Matched filter for the preamble over one loop of the file (plus a preamble),
-% so at least one instance is inside the window if the capture is long enough.
-L   = numel(pre);
-n1  = skipSample + 1;
-n2  = min(numel(x), skipSample + refLen + 2 * L);
-seg = double(x(n1:n2));
-c   = abs(fftfilt(conj(flipud(pre)), seg)).^2;
-c(1:L-1) = 0;                          % filter not yet full
-[pk, i] = max(c);
-metricdB = 10*log10(pk / mean(c(L:end)));
-offset = skipSample + (i - L);         % 0-based rx index of the first preamble sample
+function d = dmrsWaveform(ue, pusch, sfActive, sfLen)
+% Time-domain PUSCH DMRS with nothing else, column k = subframe k-1 of a frame. They
+% depend on the subframe but not on the frame. Zero where no frame has PUSCH.
+ue.Shortened = 0;                      % SRS leave the DMRS unchanged
+on = any(reshape(sfActive(:), 10, []), 2);
+g = [];
+for n = 0:9
+    ue.NSubframe = n;
+    gn = lteULResourceGrid(ue);
+    if on(n+1)
+        gn(ltePUSCHDRSIndices(ue, pusch)) = ltePUSCHDRS(ue, pusch);
+    end
+    g = [g, gn]; %#ok<AGROW>
+end
+d = reshape(lteSCFDMAModulate(ue, g), sfLen, 10);
 end
 
-function [L, refWave] = findLoopStarts(x, sync, opt, hasPreamble, pre, matFile, refWave, ...
+function [offset, metricdB, ok] = syncDmrs(x, dmrsSf, refWave, skipSample, chunkLen, thrdB)
+% Timing from the PUSCH DMRS. Every slot's DMRS is correlated with the received
+% slice, and the correlation powers are added at the frame start each one implies
+% (one DMRS symbol is only 67 us long, so this tolerates several kHz of CFO). That
+% gives the timing modulo 10 ms. The frame within the loop, needed to compare bits
+% with the right transport block, is the one whose known waveform fits best.
+% metricdB: peak over the standard deviation of the correlation, 20*log10.
+sfLen = size(dmrsSf, 1);
+half  = sfLen / 2;
+frLen = 10 * sfLen;
+refLen = numel(refWave);
+seg = double(x(skipSample+1 : min(numel(x), skipSample + chunkLen)));
+nT  = numel(seg) - half + 1;
+offset = skipSample;
+metricdB = -Inf;
+ok = false;
+if nT < 1, return; end
+d   = reshape(dmrsSf, half, 20);
+nf  = 2^nextpow2(numel(seg) + half);
+X   = fft(seg, nf);
+t   = (0:nT-1).';
+acc = zeros(frLen, 1);
+for s = find(any(d, 1))
+    c = abs(ifft(X .* conj(fft(d(:, s), nf)))).^2;
+    acc = acc + accumarray(mod(t - (s-1)*half, frLen) + 1, c(1:nT), [frLen 1]);
+end
+[pk, i] = max(acc);
+metricdB = 20*log10((pk - mean(acc)) / std(acc));
+frameOff = i - 1;                      % a frame starts here in the slice, modulo 10 ms
+
+nFr = refLen / frLen;
+nB  = round(sfLen / 8);                % coherent over 125 us, so +-4 kHz of CFO is tolerated
+nU  = floor(numel(seg) / nB) * nB;
+score = zeros(nFr, 1);
+for f = 1:nFr
+    r = double(refWave(mod((0:nU-1).' - frameOff + (f-1)*frLen, refLen) + 1));
+    score(f) = sum(abs(sum(reshape(seg(1:nU) .* conj(r), nB, []), 1)).^2);
+end
+[best, f] = max(score);
+score(f) = -Inf;
+offset = skipSample + frameOff - (f-1)*frLen;
+if offset > skipSample                 % the loop that contains the start of the slice
+    offset = offset - refLen;
+end
+ok = metricdB >= thrdB && best > 1.5 * max(score);
+end
+
+function lag = dmrsLag(x, dmrsSf, sfActive, offset, m1, maxLag, nMax)
+% Timing error (samples, within +-maxLag) of a loop start, from the DMRS of up to nMax
+% PUSCH subframes of that loop: first those from subframe m1 on, then those before it.
+% Correlation powers of single DMRS symbols are added, so it does not need the CFO.
+sfLen = size(dmrsSf, 1);
+half  = sfLen / 2;
+nf    = 2^nextpow2(half + 2 * maxLag);
+acc   = zeros(2 * maxLag + 1, 1);
+nSf   = numel(sfActive);
+n = 0;
+for m = [m1:nSf-1, m1-1:-1:0]
+    p = offset + m * sfLen;
+    if ~sfActive(m+1) || p - maxLag < 0 || p + sfLen + maxLag > numel(x), continue; end
+    for s = 0:1
+        seg = double(x(p + s*half - maxLag + (1:half + 2*maxLag)));
+        c = abs(ifft(fft(seg, nf) .* conj(fft(dmrsSf(s*half + (1:half), mod(m, 10) + 1), nf)))).^2;
+        acc = acc + c(1:2*maxLag+1);
+    end
+    n = n + 1;
+    if n == nMax, break; end
+end
+lag = 0;
+if n > 0
+    [~, i] = max(acc);
+    lag = i - 1 - maxLag;
+end
+end
+
+function [L, refWave] = findLoopStarts(x, sync, opt, prach, cfo, dmrsSf, matFile, refWave, ...
     skipSample, refLen, sfLen, fs, nRx)
 % Loop table. L.loop: consecutive loop indices (0 = the loop the sync found),
 % L.start: rx sample (0-based) of reference sample 0 of that loop, L.how: 'sync',
-% 'preamble', 'waveform' or 'extrapolated' (seamless from the loop before),
+% 'prach', 'dmrs', 'waveform' or 'extrapolated' (seamless from the loop before),
 % L.gapSamples: start minus where a seamless loop would start (NaN if not measured),
-% L.resynced: false = the single sync point is used for every loop (no preamble in
-% the reference, manual syncOffset, resyncLoops false, or no preamble found).
+% L.resynced: false = the single sync point is used for every loop (no PRACH in
+% the reference, manual syncOffset, resyncLoops false, or no PRACH found).
 L = struct('loop', 0, 'start', sync.offset, 'how', {{'sync'}}, 'gapSamples', NaN, ...
     'metricdB', sync.metricdB, 'resynced', false);
-if ~opt.resyncLoops || ~hasPreamble || strcmp(sync.method, 'manual')
+if ~opt.resyncLoops || isempty(prach) || strcmp(sync.method, 'manual')
     return;
 end
 thr = opt.syncThresholddB;
-[P, Pm] = findPreambles(x, double(pre), skipSample, refLen, thr);
+% with the CFO, which would otherwise move the peaks (see Coarse CFO)
+w = prach.wave .* exp(2j * pi * cfo * (0:numel(prach.wave)-1).' / fs);
+[P, Pm] = findPrachs(x, w, skipSample, refLen, thr);
+P  = P(Pm >= thr);
+Pm = Pm(Pm >= thr);
 if isempty(P)
     return;
 end
+P = P - prach.start;                   % loop starts
 anchors = P;
-how = repmat({'preamble'}, numel(P), 1);
+how = repmat({'prach'}, numel(P), 1);
 met = Pm;
-% Head: the samples before the first preamble belong to the loop before it,
-% whose start is unknown if the TX paused before that preamble.
+% Head: the samples before the first loop start belong to the loop before it,
+% whose start is unknown if the TX paused in between.
 if P(1) - skipSample >= sfLen
-    if strcmp(sync.method, 'waveform')
+    if any(strcmp(sync.method, {'dmrs', 'waveform'}))
         h = sync.offset;
         hm = sync.metricdB;
+        hOk = true;
+        hHow = sync.method;
     else
-        chunkLen = min(round(opt.syncChunkMs * 1e-3 * fs), P(1) - skipSample);
+        chunkLen = min(round(opt.syncDmrsMs * 1e-3 * fs), P(1) - skipSample);
         refWave = loadRefWaveform(matFile, refWave);
-        [h, hm] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, 1);
-        nSub = max(1, round(chunkLen / round(opt.syncSubblockUs * 1e-6 * fs)));
-        if hm < thr && nSub > 1
-            [h, hm] = syncWaveform(x, refWave, skipSample, chunkLen, refLen, nSub);
-        end
+        [h, hm, hOk] = syncDmrs(x, dmrsSf, refWave, skipSample, chunkLen, opt.syncDmrsThresholddB);
+        hHow = 'dmrs';
     end
     % A capture that starts inside a pause has no signal there: no head.
-    if hm >= thr && round((h - P(1)) / refLen) <= -1
+    if hOk && round((h - P(1)) / refLen) <= -1
         anchors = [h; anchors];
-        how = [{'waveform'}; how];
+        how = [{hHow}; how];
         met = [hm; met];
     end
 end
-% Consecutive loop indices; a missing preamble in between is filled in below.
+% Consecutive loop indices; a missing PRACH in between is filled in below.
 idx = zeros(numel(anchors), 1);
 for j = 2:numel(anchors)
     idx(j) = idx(j-1) + max(1, round((anchors(j) - anchors(j-1)) / refLen));
@@ -798,25 +906,44 @@ for i = 1:n
 end
 end
 
-function [pos, metdB] = findPreambles(x, pre, skipSample, refLen, thrdB)
-% All preambles in the received signal (0-based rx index of their first sample):
-% matched-filter peaks over thrdB above the mean, at most one per half loop
-% (which also removes the side peaks of the repeated preamble symbols).
-Lp = numel(pre);
+function [pos, metdB] = findPrachs(x, w, skipSample, refLen, thrdB)
+% All PRACHs in the received signal (0-based rx index of their first sample):
+% matched-filter peaks over thrdB above the mean, at most one per half loop. If
+% there is none, the highest peak, with its metdB below thrdB.
+% A PRACH cut off by the start or end of the capture leaves a false peak 0.8 ms away
+% (its cyclic prefix is a copy of its end). There only one end of w matches, whereas
+% a true peak has both halves of w in it.
+Lp = numel(w);
+h1 = 1:floor(Lp/2);
+h2 = h1(end)+1:Lp;
 pos = zeros(0, 1);
 metdB = zeros(0, 1);
 seg = double(x(skipSample+1:end));
 if numel(seg) < Lp
+    pos = skipSample;
+    metdB = -Inf;
     return;
 end
-c = abs(fftfilt(conj(flipud(pre)), seg)).^2;
+c = abs(fftfilt(conj(flipud(w)), seg)).^2;
 c(1:Lp-1) = 0;                         % filter not yet full
 fl = mean(c(Lp:end));
 half = floor(refLen / 2);
 while true
     [pk, i] = max(c);
     m = 10*log10(pk / fl);
-    if ~(m >= thrdB), break; end
+    if ~(m >= thrdB)
+        if isempty(pos)
+            pos = skipSample + (i - Lp);
+            metdB = m;
+        end
+        break;
+    end
+    y  = seg(i-Lp+1 : i);
+    ch = abs([w(h1)' * y(h1), w(h2)' * y(h2)]);
+    if min(ch) < 0.4 * max(ch)
+        c(max(1, i - 100):min(numel(c), i + 100)) = 0;      % false peak
+        continue;
+    end
     pos(end+1, 1) = skipSample + (i - Lp);   %#ok<AGROW>
     metdB(end+1, 1) = m;                     %#ok<AGROW>
     c(max(1, i - half):min(numel(c), i + half)) = 0;
@@ -870,7 +997,7 @@ function [cfo, rho] = waveformCfo(x, refWave, skipSample, chunkLen, offset, refL
 % Reference-aided coarse CFO: z = rx .* conj(reference) is a tone at the CFO
 % (times the channel); its spectral peak within +-maxHz, refined by parabolic
 % interpolation. The slice is moved forward until the reference there carries
-% signal (not the guard or a DTX subframe). rho is the CFO-compensated
+% signal (not a DTX subframe). rho is the CFO-compensated
 % normalized correlation (0..1) at this offset, to compare candidate offsets.
 refRms2 = mean(abs(double(refWave(refWave ~= 0))).^2);
 cfo = 0;
@@ -882,17 +1009,7 @@ for s0 = skipSample : chunkLen : min(numel(x) - chunkLen, skipSample + refLen)
         continue;
     end
     z  = double(x(s0 + (1:chunkLen))) .* conj(r);
-    nz = 2^nextpow2(16 * chunkLen);
-    Z  = abs(fft(z, nz)).^2;
-    f  = (0:nz-1).' * fs / nz;
-    f(f >= fs/2) = f(f >= fs/2) - fs;
-    Z(abs(f) > maxHz) = 0;
-    [~, i] = max(Z);
-    im = mod(i - 2, nz) + 1;  ip = mod(i, nz) + 1;
-    den = Z(im) - 2 * Z(i) + Z(ip);
-    d = 0;
-    if den < 0, d = 0.5 * (Z(im) - Z(ip)) / den; end
-    cfo = f(i) + d * fs / nz;
+    cfo = toneHz(z, fs, maxHz);
     xc  = double(x(s0 + (1:chunkLen)));
     rho = abs(sum(z .* exp(-1j * 2 * pi * cfo * (0:chunkLen-1).' / fs))) / ...
         sqrt(sum(abs(xc).^2) * sum(abs(r).^2));
@@ -900,17 +1017,27 @@ for s0 = skipSample : chunkLen : min(numel(x) - chunkLen, skipSample + refLen)
 end
 end
 
-function cfo = preambleCfo(x, offset, pre, fs)
-% Phase rotation between the repeated preamble symbols. Range +-fs/(2*Nfft).
-N = double(pre.symbolSamples);
-s = offset + double(pre.cpSamples);
-if double(pre.repeats) < 2 || s < 0 || s + 2*N > numel(x)
-    cfo = 0;
-    return;
+function cfo = prachCfo(x, pos, w, fs, maxHz)
+% CFO from the PRACH w that starts at rx sample pos (0-based): rx .* conj(w) is a tone at
+% the CFO. One sample of timing error costs about 85 Hz (root 1, 15.36 MS/s).
+cfo = 0;
+if pos < 0 || pos + numel(w) > numel(x), return; end
+cfo = toneHz(double(x(pos + (1:numel(w)))) .* conj(w), fs, maxHz);
 end
-y1 = double(x(s + (1:N)));
-y2 = double(x(s + N + (1:N)));
-cfo = angle(sum(conj(y1) .* y2)) * fs / (2 * pi * N);
+
+function f0 = toneHz(z, fs, maxHz)
+% Frequency of the strongest tone in z within +-maxHz: FFT peak, parabolic interpolation.
+nz = 2^nextpow2(16 * numel(z));
+Z  = abs(fft(z, nz)).^2;
+f  = (0:nz-1).' * fs / nz;
+f(f >= fs/2) = f(f >= fs/2) - fs;
+Z(abs(f) > maxHz) = 0;
+[~, i] = max(Z);
+im = mod(i - 2, nz) + 1;  ip = mod(i, nz) + 1;
+den = Z(im) - 2 * Z(i) + Z(ip);
+d = 0;
+if den < 0, d = 0.5 * (Z(im) - Z(ip)) / den; end
+f0 = f(i) + d * fs / nz;
 end
 
 %% =====================================================================
@@ -1206,7 +1333,7 @@ if isfinite(s.sampleClockOffsetPpm)
 end
 fprintf('\n');
 if s.nTxGaps > 0
-    fprintf('  TX gaps between loops: %s ms (re-synced on the next preamble)\n', ...
+    fprintf('  TX gaps between loops: %s ms (re-synced on the next PRACH)\n', ...
         strjoin(compose('%.2f', s.txGapMs), ', '));
 end
 fprintf('  %d subframes (%.2f s) | rx peak %.1f dBFS, RMS %.1f dBFS\n', s.nSubframes, ...
@@ -1226,7 +1353,7 @@ fprintf('  %.1f s\n', r.elapsedSec);
 end
 
 %% =====================================================================
-function plotResults(r, x, refWave, meta, gainTx, fs)
+function plotResults(r, x, refWave, gainTx, fs)
 s = r.summary;
 lte = r.reference.lte;
 ttl = sprintf('%s | %d sf | EVM %.2f%% | raw BER %.2e | BLER %.2e', ...
@@ -1302,9 +1429,8 @@ nfft = 4096;
 plot(fr / 1e6, 10*log10(pr));
 hold on;
 % expected uplink at the received level: reference / tx gain * channel gain
-w0 = double(meta.lteStartSample);
-nr = min(n, numel(refWave) - w0);
-[pt, ft] = pwelch(double(refWave(w0 + (1:nr))) / gainTx, hann(nfft), nfft/2, nfft, fs, 'centered');
+nr = min(n, numel(refWave));
+[pt, ft] = pwelch(double(refWave(1:nr)) / gainTx, hann(nfft), nfft/2, nfft, fs, 'centered');
 plot(ft / 1e6, 10*log10(pt) + s.channelGaindB, '--', 'LineWidth', 1);
 hold off;
 grid on;

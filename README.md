@@ -53,3 +53,24 @@ flowchart LR
    - GNU Radio streams to MATLAB over ZMQ or UDP.
    - MATLAB drives the USRP directly (Option D: USRP support package for MATLAB).
    - A real-time PUSCH decoder built in the customized srsRAN.
+
+<h2 style="border-bottom: none;">2 Current Work</h2>
+
+Handoff notes: what to do next, and the problems met so far.
+
+### 2.1 Next task
+
+1. **3GPP test signals.** Add the Fixed Reference Channels (FRCs) of TS 36.104 Annex A to `genLteUplink.m` as presets, e.g. `genLteUplink('frc', 'A3-5')`. The generator already makes the right block sizes with:
+
+   | FRC | Modulation | `nPRB` | `mcs` |
+   |---|---|---|---|
+   | A1-3 | QPSK | 25 | 5 |
+   | A3-5 | QPSK | 50 | 6 |
+   | A4-6 | 16QAM | 50 | 20 |
+   | A5-5 | 64QAM | 50 | 28 |
+
+2. **Pass/fail rule.** Make `analyzeLteUplink.m` report throughput (1 − BLER) and PASS if it is at least 95%. Check the 95% in TS 36.104 §7.2 first.
+
+### 2.2 Problems
+
+None noted yet.

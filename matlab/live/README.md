@@ -65,7 +65,7 @@ The reference is the uplink that is transmitted and measured against. `main.m` c
 Loops the uplink and repeats: capture `cfg.live.snapshotMs` (40 ms) from RF1, analyze it, update the dashboard. Close the figure to stop.
 
 - Analysis takes about 50 ms of CPU per 1 ms subframe, so a 40 ms snapshot refreshes about every 3 s. It is for tuning (gains, canceller), not for the final numbers.
-- Every snapshot is synced on its own. A snapshot that contains the preamble syncs on it; otherwise it syncs on the LTE waveform.
+- Every snapshot is synced on its own. A snapshot that contains a PRACH (one per loop of the reference) syncs on it; otherwise it syncs on the DMRS.
 - A snapshot with dropped samples is skipped (a gap would break timing and give a wrong EVM).
 - When the uplink is buried (canceller off, gain too low) the status shows "no sync" and the loop keeps going.
 - Console: one line per snapshot with RX level, EVM, SINR, raw BER, BLER, carrier leakage and CFO, plus a `TX gap` line when the uplink paused between loops (also in the history, `txGapMs`). Set `cfg.live.quiet = false` for the full analyzer report.
@@ -118,7 +118,7 @@ Set `cfg.backend = 'sim'`. `cfg.sim` sets the impairments: `cfoHz`, `snrdB`, `in
 
 1. Short reference (`cfg.gen.nFrames = 2`), low gains, attenuators between the ports.
 2. `record` mode first, 1 s. In the analysis:
-   - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink pauses, so far always where the loop restarts (1-7 ms of silence seen in live snapshots). The analyzer re-syncs on the next preamble and prints `TX gap of ... ms`; the gap is not counted in EVM/BLER, but the last subframe before it can show a few % EVM from the TX stopping. Look also for `U` in the console.
+   - **TX gaps:** `transmitRepeat` streams from the PC. If it falls behind (CPU busy, 1 GbE), the uplink pauses, so far always where the loop restarts (1-7 ms of silence seen in live snapshots). The analyzer re-syncs on the next PRACH and prints `TX gap of ... ms`; the gap is not counted in EVM/BLER, but the last subframe before it can show a few % EVM from the TX stopping. Look also for `U` in the console.
    - **Gaps inside a loop** (samples lost elsewhere) are not re-synced: they still show as EVM/BLER spikes from that point on.
 3. Then `live` mode. Compare a run with `cfg.live.pauseSec = 5`: if the `TX gap` lines disappear, the analysis is starving TX. (EVM/BLER no longer change with gaps between loops, since the analyzer re-syncs across them.)
 
